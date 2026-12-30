@@ -148,6 +148,15 @@
 //! # Ok::<(), navmesh_rs::Error>(())
 //! ```
 
+// Use local intra-doc links when the linked modules are enabled.
+#![cfg_attr(
+    not(feature = "recast"),
+    doc = "\n[`recast`]: https://docs.rs/navmesh-rs/latest/navmesh_rs/recast/"
+)]
+#![cfg_attr(
+    not(feature = "crowd"),
+    doc = "\n[`crowd::Crowd`]: https://docs.rs/navmesh-rs/latest/navmesh_rs/crowd/struct.Crowd.html"
+)]
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

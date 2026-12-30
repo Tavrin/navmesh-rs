@@ -238,6 +238,74 @@ fn answers(nav: &NavMesh) -> Vec<f32> {
 }
 
 #[test]
+fn unloading_unlinks_portals_hidden_by_later_layers() {
+    let mut nav = NavMesh::new(&params(64)).expect("layered world");
+    let bottom = commit(&mut nav, quad(0, 0, 0));
+    let right = commit(&mut nav, quad(1, 0, 0));
+    let linked = |nav: &NavMesh| {
+        let (tile, poly) = nav.tile_and_poly_by_ref(bottom).expect("bottom");
+        let mut cursor = poly.first_link;
+        while cursor != detour::NULL_LINK {
+            let link = tile.links[cursor as usize];
+            if link.r#ref == right {
+                return true;
+            }
+            cursor = link.next;
+        }
+        false
+    };
+    assert!(linked(&nav));
+    for layer in 1i32..=32 {
+        let mut bytes = quad(0, 0, 0);
+        bytes[16..20].copy_from_slice(&layer.to_le_bytes());
+        commit(&mut nav, bytes);
+    }
+    assert!(linked(&nav));
+    nav.remove_tile(right).expect("remove original neighbor");
+    assert!(!linked(&nav));
+    commit(&mut nav, quad(4, 4, 0));
+    assert!(!linked(&nav));
+}
+
+#[test]
+fn sparse_keyed_columns_distinguish_parked_tiles_across_page_edges() {
+    let opts = SlotPolicy::Keyed {
+        origin: [0, 0],
+        width: 2,
+        height: 1,
+        max_layers: 3073,
+    };
+    let mut nav =
+        NavMesh::with_policy(&params(6146), Limits::UNLIMITED, opts).expect("sparse grid");
+    let layer = |nav: &mut NavMesh, x: i32, i: i32| {
+        let mut bytes = quad(x, 0, 0);
+        bytes[16..20].copy_from_slice(&i.to_le_bytes());
+        commit(nav, bytes)
+    };
+    let left = layer(&mut nav, 0, 3072);
+    let right = layer(&mut nav, 1, 0);
+    let high = layer(&mut nav, 1, 3072);
+    assert_eq!(
+        nav.tiles_at(1, 0, 10),
+        vec![
+            nav.decode_poly_id_tile(high) as usize,
+            nav.decode_poly_id_tile(right) as usize
+        ]
+    );
+    nav.unload_tile(left).expect("park left");
+    assert!(nav.is_column_unloaded(0, 0));
+    assert!(!nav.is_column_unloaded(1, 0));
+    assert!(nav.tiles_at(0, 0, 10).is_empty());
+    nav.unload_tile(high).expect("park last layer");
+    assert!(nav.is_column_unloaded(1, 0));
+    assert!(!nav.is_column_unloaded(2, 0));
+    assert_eq!(
+        nav.tiles_at(1, 0, 10),
+        vec![nav.decode_poly_id_tile(right) as usize]
+    );
+}
+
+#[test]
 fn keyed_layer_ties_match_canonical_sequential_queries() {
     let p = params(8);
     let policy = SlotPolicy::Keyed {

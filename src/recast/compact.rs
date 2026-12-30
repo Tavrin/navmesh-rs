@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use super::{Heightfield, NOT_CONNECTED, NULL_AREA, dir_offset_x, dir_offset_y};
+use super::{BuildScratch, Heightfield, NOT_CONNECTED, NULL_AREA, dir_offset_x, dir_offset_y};
 use crate::{Error, Workspace};
 
 /// One grid column of the compact heightfield (`rcCompactCell`).
@@ -91,6 +91,35 @@ impl CompactHeightfield {
         walkable_climb: i32,
         hf: &Heightfield,
     ) -> Result<CompactHeightfield, Error> {
+        Self::build_in(ws, walkable_height, walkable_climb, hf, None)
+    }
+
+    /// Like [`Self::build`], reusing storage for columns, spans and areas.
+    pub fn build_with_scratch(
+        ws: &mut Workspace,
+        walkable_height: i32,
+        walkable_climb: i32,
+        hf: &Heightfield,
+        scratch: &mut BuildScratch,
+    ) -> Result<Self, Error> {
+        Self::build_in(ws, walkable_height, walkable_climb, hf, Some(scratch))
+    }
+
+    /// Consumes the field and returns column, span and area buffers to the
+    /// worker. Partition distances are discarded.
+    pub fn recycle(self, scratch: &mut BuildScratch) {
+        scratch.storage.keep(&mut scratch.cells, self.cells);
+        scratch.storage.keep(&mut scratch.spans, self.spans);
+        scratch.storage.keep(&mut scratch.areas, self.areas);
+    }
+
+    pub(crate) fn build_in(
+        ws: &mut Workspace,
+        walkable_height: i32,
+        walkable_climb: i32,
+        hf: &Heightfield,
+        scratch: Option<&mut BuildScratch>,
+    ) -> Result<Self, Error> {
         ws.begin();
         hf.check()?;
         let xs = hf.width;
@@ -101,6 +130,20 @@ impl CompactHeightfield {
         if span_count > 0xff_ffff {
             return Err(Error::FormatLimit("more than 2^24 compact spans"));
         }
+        let (cells, spans, areas) = match scratch {
+            Some(s) => (
+                s.storage
+                    .filled(ws, &mut s.cells, ncols, CompactCell::default())?,
+                s.storage
+                    .filled(ws, &mut s.spans, span_count, CompactSpan::default())?,
+                s.storage.filled(ws, &mut s.areas, span_count, NULL_AREA)?,
+            ),
+            None => (
+                ws.vec(ncols, CompactCell::default())?,
+                ws.vec(span_count, CompactSpan::default())?,
+                ws.vec(span_count, NULL_AREA)?,
+            ),
+        };
         let mut chf = CompactHeightfield {
             width: xs,
             height: zs,
@@ -114,10 +157,10 @@ impl CompactHeightfield {
             bmax: hf.bmax,
             cs: hf.cs,
             ch: hf.ch,
-            cells: ws.vec(ncols, CompactCell::default())?,
-            spans: ws.vec(span_count, CompactSpan::default())?,
+            cells,
+            spans,
             dist: Vec::new(),
-            areas: ws.vec(span_count, NULL_AREA)?,
+            areas,
         };
         chf.bmax[1] += walkable_height as f32 * hf.ch;
         const MAX_HEIGHT: i32 = 0xffff;

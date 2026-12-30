@@ -8,6 +8,12 @@
 //!   [`RefLayout`]).
 //! - [`NavMeshQuery`] runs every upstream query over a borrowed navmesh, with a
 //!   [`QueryFilter`] and its own node pools.
+//! - [`DetachedQuery`] retains that workspace between frames without borrowing
+//!   the mesh. Reattaching checks the mesh and filter revisions. Standard
+//!   sliced A* can opt into [`DetachedQuery::attach_streaming`] to tolerate
+//!   unrelated tile loads and removals.
+//! - [`PathScheduler`] shares a frame budget across checked sliced searches,
+//!   including incremental path reconstruction and partial path diagnostics.
 //!
 //! Poly refs are 64-bit with the default `polyref64` feature (upstream's
 //! `DT_POLYREF64`), 32-bit without it. The width changes the link size in tile
@@ -35,6 +41,8 @@
 mod any_angle;
 pub use any_angle::{AnyAnglePath, AnyAnglePoint, AnyAngleSearch};
 mod builder;
+mod detached;
+pub use detached::{AttachedQuery, DetachedQuery};
 mod endian;
 pub(crate) mod math;
 mod navmesh;
@@ -44,6 +52,8 @@ pub(crate) mod node;
 pub(crate) mod query;
 mod query_local;
 mod resumable;
+mod scheduler;
+pub use scheduler::{PathFrame, PathHandle, PathScheduler, RouteGuide, ScheduledPath};
 mod tile;
 
 pub use builder::{

@@ -149,7 +149,7 @@ pub(crate) struct QueryData {
     pub end_pos: [f32; 3],
     pub options: u32,
     pub raycast_limit_sqr: f32,
-    /// [`NavMesh::epoch`] when the sliced search began.
+    /// [`NavMesh::epoch`] at initialization or the last checked streaming step.
     pub epoch: u64,
 }
 
@@ -159,7 +159,9 @@ pub(crate) fn pool_changed(nav: &NavMesh, epoch: u64, pool: &NodePool) -> bool {
     if nav.runtime_links_changed_at() > epoch {
         return true;
     }
-    if nav.epoch() == epoch {
+    // Pure additions are common while streaming. Avoid copying and sorting
+    // the entire visited set if the removal log has nothing to check.
+    if nav.epoch() == epoch || !nav.changed_since(epoch, &mut |_| true) {
         return false;
     }
     let mut slots: Vec<u32> = pool
@@ -175,6 +177,11 @@ pub(crate) fn pool_changed(nav: &NavMesh, epoch: u64, pool: &NodePool) -> bool {
 /// Query workspace over a navmesh (`dtNavMeshQuery`): it owns the node pools and
 /// the open list, so one query object serves one thread.
 pub struct NavMeshQuery<'a> {
+    // Present only while checked detached storage is attached. External
+    // resumable searches inherit the same revision checks.
+    pub(super) filter_revision: Option<u64>,
+    // Travels with the attached query, including through DerefMut swaps.
+    pub(super) streaming: bool,
     pub(crate) nav: &'a NavMesh,
     pub(crate) node_pool: NodePool,
     pub(crate) tiny_node_pool: NodePool,
@@ -192,6 +199,8 @@ impl<'a> NavMeshQuery<'a> {
             return Err(Error::InvalidParameter("max_nodes must be in 1..=65535"));
         }
         Ok(NavMeshQuery {
+            filter_revision: None,
+            streaming: false,
             nav,
             node_pool: NodePool::new(max_nodes, next_pow2((max_nodes / 4) as u32).max(1) as usize)?,
             tiny_node_pool: NodePool::new(64, 32)?,
@@ -429,6 +438,7 @@ impl<'a> NavMeshQuery<'a> {
         frand: &mut dyn FnMut() -> f32,
         budget: &mut Option<&mut Budget>,
     ) -> Result<(PolyRef, [f32; 3], Status), Error> {
+        self.check_pool_available()?;
         if !self.nav.is_valid_poly_ref(start_ref)
             || !visfinite(center)
             || max_radius < 0.0
@@ -865,6 +875,53 @@ impl<'a> NavMeshQuery<'a> {
         ])
     }
 
+    /// Recompute a corridor's cost by walking its directed portal midpoints
+    /// with the current filter. Includes both endpoint segments. Useful for
+    /// comparing a repaired path with a fresh search under the same rules.
+    ///
+    /// The search's node pool can retain the first position used to enter a
+    /// polygon even when its parent changes. This method evaluates the final
+    /// sequence independently of that search history. A changed filter or
+    /// missing portal can invalidate a previously successful corridor.
+    pub fn corridor_cost(
+        &self,
+        path: &[PolyRef],
+        start: &[f32; 3],
+        end: &[f32; 3],
+        filter: &dyn QueryFilter,
+    ) -> Result<f32, Error> {
+        if path.is_empty() || !visfinite(start) || !visfinite(end) {
+            return Err(Error::InvalidParameter("corridor or positions"));
+        }
+        let mut current = self.valid_tp(path[0])?;
+        if !self.passes_filter(current, filter) {
+            return Err(Error::InvalidRef);
+        }
+        let mut previous = None;
+        let mut from = *start;
+        let mut total = 0.;
+        let mut remaining = path[1..].iter();
+        loop {
+            let next = remaining.next().map(|&r| self.valid_tp(r)).transpose()?;
+            let to = match next {
+                Some(tp) if self.passes_filter(tp, filter) => self
+                    .edge_mid_point_tp(current, tp)
+                    .ok_or(Error::InvalidRef)?,
+                Some(_) => return Err(Error::InvalidRef),
+                None => *end,
+            };
+            let cost = filter.cost(&from, &to, previous, current, next);
+            total += cost;
+            if cost < 0. || !total.is_finite() {
+                return Err(Error::InvalidParameter("corridor cost"));
+            }
+            let Some(tp) = next else { return Ok(total) };
+            previous = Some(current);
+            current = tp;
+            from = to;
+        }
+    }
+
     /// A* path from `start_ref` to `end_ref` (`findPath`), at most `max_path`
     /// polygons. The status carries `PARTIAL_RESULT`, `OUT_OF_NODES` and
     /// `BUFFER_TOO_SMALL` like upstream.
@@ -964,6 +1021,7 @@ impl<'a> NavMeshQuery<'a> {
         heuristic_scale: f32,
         budget: &mut Option<&mut Budget>,
     ) -> Result<Status, Error> {
+        self.check_pool_available()?;
         path.clear();
         if !self.nav.is_valid_poly_ref(start_ref)
             || !self.nav.is_valid_poly_ref(end_ref)
@@ -1194,6 +1252,7 @@ impl<'a> NavMeshQuery<'a> {
         filter: &dyn QueryFilter,
         options: u32,
     ) -> Result<Status, Error> {
+        self.check_pool_available()?;
         let _ = filter;
         self.query = QueryData {
             status: Status::FAILURE,
@@ -1220,6 +1279,11 @@ impl<'a> NavMeshQuery<'a> {
         }
         self.query.epoch = self.nav.epoch();
         if start_ref == end_ref {
+            if self.streaming {
+                // A previous search's nodes do not belong to this trivial job.
+                self.node_pool.clear();
+                self.open_list.clear();
+            }
             self.query.status = Status::SUCCESS;
             return Ok(Status::OK);
         }
@@ -1251,6 +1315,26 @@ impl<'a> NavMeshQuery<'a> {
         Err(Error::Failed)
     }
 
+    // Keep both the frontier and the parent chain intact until finalization.
+    // Plain queries (including crowd and route) retain upstream semantics.
+    pub(super) fn check_pool_available(&self) -> Result<(), Error> {
+        if self.filter_revision.is_some()
+            && self.query.status & (Status::IN_PROGRESS | Status::SUCCESS) != 0
+        {
+            return Err(Error::InvalidParameter("sliced search owns the node pool"));
+        }
+        Ok(())
+    }
+
+    // A default QueryData has equal (zero) endpoints. On a checked
+    // workspace that means idle, never a successful one-polygon path.
+    fn check_sliced_job(&self) -> Result<(), Error> {
+        if self.filter_revision.is_some() && self.query.status == 0 {
+            return Err(Error::InvalidParameter("no active sliced search"));
+        }
+        Ok(())
+    }
+
     /// Runs up to `max_iter` iterations of the sliced search
     /// (`updateSlicedFindPath`): the query status and the iterations done.
     pub fn update_sliced_find_path(
@@ -1258,6 +1342,16 @@ impl<'a> NavMeshQuery<'a> {
         max_iter: usize,
         filter: &dyn QueryFilter,
     ) -> Result<(Status, usize), Error> {
+        self.update_sliced_guided(max_iter, filter, None)
+    }
+
+    pub(super) fn update_sliced_guided(
+        &mut self,
+        max_iter: usize,
+        filter: &dyn QueryFilter,
+        guidance: Option<&super::scheduler::Guidance>,
+    ) -> Result<(Status, usize), Error> {
+        self.check_sliced_job()?;
         let st = self.query.status;
         if st & Status::IN_PROGRESS == 0 {
             return if st & Status::FAILURE != 0 {
@@ -1386,7 +1480,8 @@ impl<'a> NavMeshQuery<'a> {
                     cost += filter.cost(&npos, &end_pos, Some(best), nei, None);
                     heuristic = 0.0;
                 } else {
-                    heuristic = vdist(&npos, &self.query.end_pos) * H_SCALE;
+                    let straight = vdist(&npos, &self.query.end_pos) * H_SCALE;
+                    heuristic = guidance.map_or(straight, |g| g.estimate(self.nav, nref, straight));
                 }
                 let total = cost + heuristic;
                 let bpidx = self.node_pool.nodes[bn].pidx;
@@ -1435,6 +1530,7 @@ impl<'a> NavMeshQuery<'a> {
         max_path: usize,
     ) -> Result<Status, Error> {
         path.clear();
+        self.check_sliced_job()?;
         if max_path == 0 {
             return Err(Error::InvalidParameter("max_path"));
         }
@@ -1469,6 +1565,7 @@ impl<'a> NavMeshQuery<'a> {
         max_path: usize,
     ) -> Result<Status, Error> {
         path.clear();
+        self.check_sliced_job()?;
         if existing.is_empty() || max_path == 0 {
             return Err(Error::InvalidParameter("existing or max_path"));
         }
@@ -1912,18 +2009,28 @@ pub(crate) fn closest_point_on_boundary(tile: &MeshTile, poly: &Poly, pos: &[f32
 
 // A detached query retains sliced-search state while the caller mutates tiles
 // between crowd updates. Attaching borrows the navmesh only for that update.
-#[cfg(any(feature = "crowd", feature = "route"))]
-pub(crate) struct DetachedQuery {
+pub(crate) struct QueryStorage {
     pub(crate) node_pool: NodePool,
     tiny_node_pool: NodePool,
     pub(crate) open_list: NodeQueue,
     pub(crate) query: QueryData,
     fixes: UpstreamFixes,
 }
-#[cfg(any(feature = "crowd", feature = "route"))]
-impl DetachedQuery {
+impl QueryStorage {
+    pub(super) fn reserved_bytes(&self) -> usize {
+        self.node_pool.reserved_bytes()
+            + self.tiny_node_pool.reserved_bytes()
+            + self.open_list.reserved_bytes()
+    }
+
     pub(crate) fn new(nav: &NavMesh, max_nodes: usize) -> Result<Self, Error> {
         Ok(NavMeshQuery::new(nav, max_nodes)?.detach())
+    }
+    pub(super) fn clear(&mut self) {
+        self.node_pool.clear();
+        self.tiny_node_pool.clear();
+        self.open_list.clear();
+        self.query = QueryData::default();
     }
     #[cfg(feature = "crowd")]
     pub(crate) fn set_fixes(&mut self, fixes: UpstreamFixes) {
@@ -1931,6 +2038,8 @@ impl DetachedQuery {
     }
     pub(crate) fn attach(self, nav: &NavMesh) -> NavMeshQuery<'_> {
         NavMeshQuery {
+            filter_revision: None,
+            streaming: false,
             nav,
             node_pool: self.node_pool,
             tiny_node_pool: self.tiny_node_pool,
@@ -1940,10 +2049,9 @@ impl DetachedQuery {
         }
     }
 }
-#[cfg(any(feature = "crowd", feature = "route"))]
 impl NavMeshQuery<'_> {
-    pub(crate) fn detach(self) -> DetachedQuery {
-        DetachedQuery {
+    pub(crate) fn detach(self) -> QueryStorage {
+        QueryStorage {
             node_pool: self.node_pool,
             tiny_node_pool: self.tiny_node_pool,
             open_list: self.open_list,

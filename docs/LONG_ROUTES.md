@@ -1,8 +1,183 @@
 # Long-route measurement
 
-The ignored `route_world` integration test measures the production sliced search
-through its eight-slot path queue. It adds no runtime feature or library behavior.
-Enable `parallel` and run the ignored test in release mode. The module documentation
+For a single path in 0.2.6, see [sliced A*](../README.md#one-sliced-search).
+For routing through sector summaries, see [directed routes](#directed-routes).
+The unreleased [`detour::PathScheduler`](../README.md#sharing-a-frame-budget-across-paths)
+shares work across independent jobs, including path reconstruction. Its
+[frame workload](../examples/path_frames.rs) measures that scheduler separately.
+
+## Streaming bursts and corridor repair
+
+Run [streaming_routes](../examples/streaming_routes.rs) from this checkout
+with the unreleased `detour` scheduler.
+
+```sh
+cargo run --locked --release -p navmesh-rs --no-default-features --features std,detour --example streaming_routes
+```
+
+A 64 by 48 grid has four walls with narrow openings and one square per
+loaded tile. The initial and edited trials submit 128 trips between opposite edges plus three
+control jobs. Each slot has 4,096 nodes. After one turn per job the program
+cancels two controls and reloads a discovered tile of the third. Its result
+must be `Error::MeshChanged`. Four unrelated reloads follow on the same
+frames in every trial. Each frame after the first allows 2,048 turns.
+
+Compare `initial_fair` (one turn per job) with `initial_batched` (up to 2,048
+consecutive turns). The program then unloads one central tile, runs both
+full searches again and offers the original corridors to `submit_repair`
+using the longer quantum. Compare `edited_hint_batched` with
+`edited_full_batched` to isolate the effect of repair. Only full routes count
+towards latency. Plain scheduling must preserve every corridor and status.
+All trials check endpoints, current filter decisions and forward portals.
+
+On one x86-64 Linux release run with the features above, the first full
+route arrived earlier when jobs could keep the scheduler for 2,048 turns.
+For each mesh state the two full searches performed exactly the same
+work and returned identical paths.
+
+| Trial | First full frame | Median frame | p95 frame | Last frame | Turns | A* expansions |
+|---|---:|---:|---:|---:|---:|---:|
+| Initial, one turn | 53 | 77 | 95 | 95 | 191,007 | 177,668 |
+| Initial, up to 2,048 | 2 | 57 | 94 | 95 | 191,007 | 177,668 |
+| Edited, one turn | 52 | 78 | 95 | 96 | 192,873 | 179,472 |
+| Edited, up to 2,048 | 2 | 58 | 95 | 96 | 192,873 | 179,472 |
+| Edited, up to 2,048 with hints | 2 | 7 | 10 | 11 | 18,937 | 2,114 |
+
+The removed tile affected 61 routes. The scheduler revalidated 67 intact
+corridors, repaired 60 and retried one full search. The 18,937 turns included
+13,338 hint checks, 63 repair steps, 3,421 emitted references and one
+stale failure. Of 128 outputs, 69 matched fresh A* exactly. Hints used
+13,456 references versus 13,400 for fresh searches, with at most two
+extra references on any route.
+
+The first frame counts toward latency. Frame numbers represent simulated
+work allowances. Each trial times one burst of submissions and individual
+`advance` calls. Hint copying, sorting and storage growth count toward
+submission. Scheduler creation, resolving endpoints, tile edits, consuming
+paths and validation are excluded. Timings vary with load and cache state.
+The trials run in fixed order. The p99 for a small number of frames can
+equal the maximum. Polygon counts describe corridor size. Distance and
+traversal cost can differ even for equal counts.
+
+## Guided searches and owned hints
+
+The [same workload](../examples/streaming_routes.rs) also runs a fresh
+search using a shared `RouteGuide`. It builds eight distance fields from
+the corners and edge midpoints on the current resident graph. For a node
+in tile A and a goal in B each field L contributes
+`max(0, hops(L,B) - hops(L,A))`. Unknown distances contribute zero.
+The maximum estimate times a configured step distance competes with the
+straight-line estimate. The search uses the larger value, with the
+uniform cost multiplier. Tile links carry direction. The guide ignores
+connectivity inside a tile, filter restrictions and varying portal spacing.
+The estimate can overstate travel distance, so compare actual output costs
+before adopting it. A large step distance puts more weight on tile crossings.
+
+### Choosing a path policy
+
+- Use `submit` for ordinary sliced A*, especially after opening a cheaper
+  path or changing costs. Increase the filter revision when filter behavior
+  changes. Re-resolve references after tile edits.
+- Try `submit_guided` when many new requests can share the setup and your
+  filter reports `uniform_cost`. It never removes neighbors from the graph.
+  New jobs ignore foreign or structurally outdated guides. Active jobs
+  retain the hint across unrelated edits, subject to normal streaming
+  checks. Rebuild when `guide.is_current(&nav)` becomes false. An
+  unsuccessful or node-limited attempt retries the ordinary search from
+  scratch, so hard failures may take longer. `guided_expansions` is a
+  subset of `expansions`. `guide_resets` counts the retry setup turns.
+- Use `submit_repair` for continuity when an intact old route is still
+  acceptable. `submit_repair_owned` takes the same arguments with a final
+  `Vec<PolyRef>` in place of a slice. The vector's spare capacity also
+  stays in the slot until removal. Budget `ceil(2 * len / 8)` preparation
+  turns before validation. Each turn adds or drains up to eight entries
+  in an index heap, at most 16 levels per entry. A failed operation
+  consumes one turn. Repeated references fail through `result`. Call
+  `reserve_owned_repairs` before the burst to preallocate the extra
+  indexes. Query reset, allocation beyond the reservation and acquiring
+  the original vector remain outside `advance`.
+
+### Comparing the workloads
+
+`initial_guided` and `edited_guided` use the same 2,048-turn quantum as
+their ordinary batched controls. The mixed trials reuse the edited world,
+assigning every third job a short local trip, the next a common destination
+on the opposite edge and the last its original endpoint. Output groups
+report completed-job expansions and waits by side, distance and shared
+destination. All runs check the live route. Owned repairs must match the
+borrowed results exactly, including whether the old hint needs a bridge.
+
+`setup_us` includes guide construction or owned index reservation. The
+owned run moves the existing vector from the earlier successful search.
+There is no copy before submission. `scratch_bytes` is the scheduler's
+reserved vector storage immediately after submission, including any
+owned hints. The guide table is shown separately. `guide_tile_visits`
+counts setup work outside the turn budget. A table row needs 36 bytes
+per resident tile, plus one temporary queue index per tile during setup.
+
+`corridor_cost` evaluates a corridor using the current filter and directed
+portal midpoints, including endpoint segments. It gives the same positions
+for identical output paths even when search histories differ. This is a
+comparison against fresh A*, with no claim of global optimality.
+`ratio_p95` and `ratio_max` compare candidate and baseline costs per trip.
+The [scheduler tests](../tests/path_scheduler.rs) also show how an intact
+detour can remain traversable when reopening a gate or lowering an area
+cost makes the direct path cheaper.
+
+### Observed guide and preparation tradeoffs
+
+One x86-64 Linux release run with the command above used 32-bit references,
+a step distance of one world unit and 128 measured requests per trial. All
+requests returned complete routes. The two cancellations and one deliberate
+stale request are additional controls. Counts include their work. All
+latencies in the table are simulated frames. Wall times below come from a
+single run and can vary with CPU load.
+
+| Trial | Quantum | First | Median | p95 | p99 | Last | Turns | A* expansions |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Fresh ordinary | 2,048 | 2 | 57 | 94 | 95 | 95 | 191,007 | 177,668 |
+| Fresh guided | 2,048 | 2 | 10 | 17 | 18 | 18 | 34,439 | 21,096 |
+| Edited ordinary | 2,048 | 2 | 58 | 95 | 95 | 96 | 192,873 | 179,472 |
+| Edited guided | 2,048 | 2 | 9 | 16 | 17 | 17 | 31,663 | 18,262 |
+| Edited borrowed hint | 2,048 | 2 | 7 | 10 | 11 | 11 | 18,937 | 2,114 |
+| Edited owned hint | 2,048 | 2 | 7 | 12 | 12 | 12 | 22,315 | 2,114 |
+| Mixed ordinary | 1 | 2 | 53 | 82 | 82 | 82 | 165,602 | 156,215 |
+| Mixed guided | 1 | 2 | 11 | 13 | 13 | 13 | 23,645 | 14,258 |
+| Mixed guided | 2,048 | 2 | 7 | 12 | 13 | 13 | 23,645 | 14,258 |
+
+In the mixed workload all 43 short trips finished on frame 2 with fair
+rotation. Batching guided jobs delayed some short trips until frame 13.
+Keep fair rotation when late short trips would disrupt the application.
+
+| Policy | Total ordinary cost | Total candidate cost | Trips costing more | Worst increase |
+|---|---:|---:|---:|---:|
+| Fresh guided | 11,531.725 | 10,452.608 | 4 | 0.37% |
+| Edited guided | 11,560.629 | 10,473.410 | 5 | 0.38% |
+| Edited repair, both modes | 11,560.629 | 11,580.603 | 28 | 1.09% |
+| Mixed guided, both quanta | 8,404.511 | 7,401.939 | 1 | 0.37% |
+
+These are measured differences in portal-midpoint cost. A route counts
+as more expensive when it exceeds the fresh cost by more than 0.0001.
+This one grid cannot bound cost differences on other maps.
+
+The initial table used 104,868 bytes, visited 23,232 tiles across eight
+fields and took 0.66 ms to build. Scheduler storage was 31,765,404 bytes
+before hint buffers. For fresh batched paths, total submission plus
+advancement fell from 56.20 to 8.64 ms with the guide. The p95 advance
+time fell from 0.69 to 0.58 ms. On the edited world p95 advance time
+increased from 0.65 to 0.78 ms despite finishing the burst sooner.
+
+Owned repair reduced submission from 0.51 to 0.04 ms after a separate
+0.29 ms reservation. It moved 3,378 turns into frame budgets and used
+32,035,168 bytes of scheduler storage including the moved vectors.
+Submission plus advancement cost 3.22 ms versus 3.03 ms for borrowed
+hints. Choose ownership for predictable preparation, with a possible
+increase in total work.
+
+## Measuring the eight-slot queue
+
+The ignored `route_world` integration test measures sliced searches through
+`crowd::PathQueue`. Enable `parallel` and run the ignored test in release mode. The module documentation
 lists the environment controls and JSON report destination.
 
 Both worlds use seeded terrain, a spanning wall, an elevated slab and directed

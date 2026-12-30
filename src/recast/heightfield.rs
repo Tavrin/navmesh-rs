@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use super::{NULL_AREA, SPAN_MAX_HEIGHT, dir_offset_x, dir_offset_y, validate_mesh};
+use super::{BuildScratch, NULL_AREA, SPAN_MAX_HEIGHT, dir_offset_x, dir_offset_y, validate_mesh};
 use crate::common::{ceil_i32, clamp, floor_i32, fmax, fmin, v3, vmax, vmin};
 use crate::{Error, Workspace};
 
@@ -24,7 +24,7 @@ pub struct Span {
 
 /// A dynamic heightfield of solid spans (`rcHeightfield`). Spans of a column are
 /// kept bottom to top in a linked list over one span pool, as upstream does.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Heightfield {
     /// Width in cells (x).
     pub width: i32,
@@ -40,7 +40,33 @@ pub struct Heightfield {
     pub ch: f32,
     heads: Vec<u32>,
     pool: Vec<Span>,
+    charged_pool_capacity: usize,
+    pool_allocations: usize,
+    pool_bytes: usize,
     free: u32,
+}
+
+impl Clone for Heightfield {
+    fn clone(&self) -> Self {
+        // A cloned Vec owns its own storage and may have less spare capacity.
+        // Its future growth is charged from that capacity. Only the original
+        // field may report its allocation history when recycled.
+        let pool = self.pool.clone();
+        Self {
+            width: self.width,
+            height: self.height,
+            bmin: self.bmin,
+            bmax: self.bmax,
+            cs: self.cs,
+            ch: self.ch,
+            heads: self.heads.clone(),
+            charged_pool_capacity: pool.capacity(),
+            pool,
+            pool_allocations: 0,
+            pool_bytes: 0,
+            free: self.free,
+        }
+    }
 }
 
 /// Spans of one column, bottom to top.
@@ -97,6 +123,34 @@ impl Heightfield {
         cs: f32,
         ch: f32,
     ) -> Result<Heightfield, Error> {
+        Self::new_in(ws, width, height, bmin, bmax, cs, ch, None)
+    }
+
+    /// Like [`Self::new`], taking empty column and span buffers from `scratch`.
+    /// Call [`Self::recycle`] when finished with the field.
+    pub fn new_with_scratch(
+        ws: &mut Workspace,
+        width: i32,
+        height: i32,
+        bmin: [f32; 3],
+        bmax: [f32; 3],
+        cs: f32,
+        ch: f32,
+        scratch: &mut BuildScratch,
+    ) -> Result<Heightfield, Error> {
+        Self::new_in(ws, width, height, bmin, bmax, cs, ch, Some(scratch))
+    }
+
+    pub(crate) fn new_in(
+        ws: &mut Workspace,
+        width: i32,
+        height: i32,
+        bmin: [f32; 3],
+        bmax: [f32; 3],
+        cs: f32,
+        ch: f32,
+        scratch: Option<&mut BuildScratch>,
+    ) -> Result<Heightfield, Error> {
         ws.begin();
         if width < 0 || height < 0 || (width == 0) != (height == 0) {
             return Err(Error::InvalidParameter("heightfield size"));
@@ -113,7 +167,13 @@ impl Heightfield {
         if cells >= u32::MAX as usize {
             return Err(Error::SizeOverflow);
         }
-        let heads = ws.vec(cells, NONE)?;
+        let (heads, pool) = match scratch {
+            Some(s) => (
+                s.storage.filled(ws, &mut s.heads, cells, NONE)?,
+                s.storage.remove(&mut s.pool),
+            ),
+            None => (ws.vec(cells, NONE)?, Vec::new()),
+        };
         Ok(Heightfield {
             width,
             height,
@@ -122,9 +182,21 @@ impl Heightfield {
             cs,
             ch,
             heads,
-            pool: Vec::new(),
+            charged_pool_capacity: 0,
+            pool_allocations: 0,
+            pool_bytes: 0,
+            pool,
             free: NONE,
         })
+    }
+
+    /// Consumes the field, offering its empty buffers to the worker.
+    pub fn recycle(self, scratch: &mut BuildScratch) {
+        let stats = &mut scratch.storage.stats;
+        stats.allocations = stats.allocations.saturating_add(self.pool_allocations);
+        stats.requested_bytes = stats.requested_bytes.saturating_add(self.pool_bytes);
+        scratch.storage.keep(&mut scratch.heads, self.heads);
+        scratch.storage.keep(&mut scratch.pool, self.pool);
     }
 
     /// Spans of the column at `x + z * width`, bottom to top.
@@ -185,15 +257,30 @@ impl Heightfield {
         if self.pool.len() >= NONE as usize - 1 {
             return Err(Error::SizeOverflow);
         }
-        ws.push(
-            &mut self.pool,
-            Span {
-                smin: 0,
-                smax: 0,
-                area: 0,
-                next: NONE,
-            },
-        )?;
+        // Logical growth is independent of the recycled allocation. In
+        // particular a warm pool cannot circumvent this stage's byte limit.
+        let n = self.pool.len();
+        if n == self.charged_pool_capacity {
+            let additional = n.max(1);
+            let want = n.checked_add(additional).ok_or(Error::SizeOverflow)?;
+            ws.charge_bytes::<Span>(additional)?;
+            if self.pool.capacity() < want {
+                self.pool
+                    .try_reserve_exact(additional)
+                    .map_err(|_| Error::AllocationFailed)?;
+                self.pool_allocations += 1;
+                self.pool_bytes = self
+                    .pool_bytes
+                    .saturating_add(want * core::mem::size_of::<Span>());
+            }
+            self.charged_pool_capacity = want;
+        }
+        self.pool.push(Span {
+            smin: 0,
+            smax: 0,
+            area: 0,
+            next: NONE,
+        });
         Ok((self.pool.len() - 1) as u32)
     }
 

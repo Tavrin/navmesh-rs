@@ -6,6 +6,43 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- `detour::PathScheduler` shares a work budget across streaming sliced A*
+  jobs. Path reconstruction, partial path diagnostics and stale job failures
+  consume turns. Ready paths borrow preallocated storage until removed.
+  See the [frame workload](examples/path_frames.rs).
+- Choose longer runs with `PathScheduler::set_quantum` to return some
+  full routes earlier in a burst. `submit_repair` checks an old ground
+  corridor, searches across damage and retries a full search as needed.
+  See the [game loop](examples/game_loop.rs) and
+  [streaming comparison](examples/streaming_routes.rs).
+- Share tile landmark distances with `detour::RouteGuide` and
+  `PathScheduler::submit_guided` on uniform-cost meshes. Track expansions
+  per job, scheduler storage and the traversal cost of final corridors.
+- Move previous corridors into `submit_repair_owned` for incremental
+  preparation. `reserve_owned_repairs` preallocates indexes before a burst.
+- `recast::BuildScratch` reuses bounded buffer storage across builds and
+  caches detail refinement work within a polygon. Use `tiles_with_scratch`
+  or `tiles_parallel_with_scratch` for batches. See the [example](examples/reuse.rs).
+- `detour::DetachedQuery` can retain sliced path state between frames while
+  releasing the mesh borrow. Checked attachments reject stale mesh or
+  filter revisions, including on resumable polygon searches. Resetting the
+  workspace reuses its node pools. See the [example](examples/detached_jobs.rs).
+- Choose `attach_streaming` throughout a standard ground-only sliced path to
+  allow unrelated tile additions and removals. Newly opened routes can be
+  missed. Other search modes retain strict revision checks.
+
+### Fixed
+
+- Removing a tile now disconnects portals on older layers even when more
+  than 32 layers share a column. Sparse keyed queries skip empty pages.
+
+- Resumable Detour queries identify the mesh independently of its memory
+  address, so moving a mesh preserves its searches and a replacement at
+  the same address cannot inherit them.
+- Both installation snippets now select the 0.2 series.
+
 ## [0.2.6] - 2026-11-21
 
 ### Added

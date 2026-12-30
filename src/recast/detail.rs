@@ -1,6 +1,10 @@
 //! Detail mesh (upstream `RecastMeshDetail.cpp`).
 
+mod refine;
+
+use super::BuildScratch;
 use alloc::vec::Vec;
+use refine::{Facets, Refinement};
 
 use super::area::check_chf;
 use super::{
@@ -104,6 +108,40 @@ impl PolyMeshDetail {
         sample_max_error: f32,
         fixes: UpstreamFixes,
     ) -> Result<PolyMeshDetail, Error> {
+        Self::build_in(ws, mesh, chf, sample_dist, sample_max_error, fixes, None)
+    }
+
+    /// Like [`Self::build_with_fixes`], reusing patch and polygon buffers.
+    /// The optional detail cache is reset for each polygon.
+    pub fn build_with_scratch(
+        ws: &mut Workspace,
+        mesh: &PolyMesh,
+        chf: &CompactHeightfield,
+        sample_dist: f32,
+        sample_max_error: f32,
+        fixes: UpstreamFixes,
+        scratch: &mut BuildScratch,
+    ) -> Result<PolyMeshDetail, Error> {
+        Self::build_in(
+            ws,
+            mesh,
+            chf,
+            sample_dist,
+            sample_max_error,
+            fixes,
+            Some(scratch),
+        )
+    }
+
+    pub(crate) fn build_in(
+        ws: &mut Workspace,
+        mesh: &PolyMesh,
+        chf: &CompactHeightfield,
+        sample_dist: f32,
+        sample_max_error: f32,
+        fixes: UpstreamFixes,
+        mut scratch: Option<&mut BuildScratch>,
+    ) -> Result<PolyMeshDetail, Error> {
         ws.begin();
         check_surface_chf(ws, chf)?;
         let mut dmesh = PolyMeshDetail::default();
@@ -143,8 +181,14 @@ impl PolyMeshDetail {
         let mut verts = [0.0f32; 256 * 3];
         let mut npoly_verts = 0usize;
         let (mut maxhw, mut maxhh) = (0i32, 0i32);
-        let mut bounds = ws.vec(npolys * 4, 0i32)?;
-        let mut poly = ws.vec(nvp * 3, 0.0f32)?;
+        let cache_detail = scratch.as_ref().is_some_and(|s| s.cache_detail);
+        let (mut bounds, mut poly) = match scratch.as_deref_mut() {
+            Some(s) => (
+                s.storage.filled(ws, &mut s.bounds, npolys * 4, 0i32)?,
+                s.storage.filled(ws, &mut s.poly, nvp * 3, 0.0f32)?,
+            ),
+            None => (ws.vec(npolys * 4, 0i32)?, ws.vec(nvp * 3, 0.0f32)?),
+        };
         for i in 0..npolys {
             let p = &mesh.polys[i * nvp * 2..];
             let (mut xmin, mut xmax, mut ymin, mut ymax) = (chf.width, 0, chf.height, 0);
@@ -170,8 +214,12 @@ impl PolyMeshDetail {
             maxhw = maxhw.max(xmax - xmin);
             maxhh = maxhh.max(ymax - ymin);
         }
+        let patch_len = (maxhw as usize) * (maxhh as usize);
         let mut hp = HeightPatch {
-            data: ws.vec((maxhw as usize) * (maxhh as usize), 0u16)?,
+            data: match scratch.as_deref_mut() {
+                Some(s) => s.storage.filled(ws, &mut s.patch, patch_len, 0u16)?,
+                None => ws.vec(patch_len, 0u16)?,
+            },
             xmin: 0,
             ymin: 0,
             width: 0,
@@ -222,6 +270,7 @@ impl PolyMeshDetail {
                 &mut edges,
                 &mut samples,
                 fixes,
+                cache_detail,
             )?;
             for v in verts[..nverts * 3].chunks_exact_mut(3) {
                 v[0] += orig[0];
@@ -241,6 +290,11 @@ impl PolyMeshDetail {
             dmesh.verts.extend_from_slice(&verts[..nverts * 3]);
             ws.reserve(&mut dmesh.tris, ntris * 4)?;
             dmesh.tris.extend(tris.iter().map(|&t| t as u8));
+        }
+        if let Some(s) = scratch {
+            s.storage.keep(&mut s.bounds, bounds);
+            s.storage.keep(&mut s.poly, poly);
+            s.storage.keep(&mut s.patch, hp.data);
         }
         Ok(dmesh)
     }
@@ -576,7 +630,10 @@ fn get_height(fx: f32, fy: f32, fz: f32, ics: f32, ch: f32, radius: i32, hp: &He
 const EV_UNDEF: i32 = -1;
 const EV_HULL: i32 = -2;
 
-fn find_edge(edges: &[i32], nedges: usize, s: i32, t: i32) -> i32 {
+fn find_edge(edges: &[i32], nedges: usize, s: i32, t: i32, index: Option<&Facets>) -> i32 {
+    if let Some(index) = index {
+        return index.find(edges, s, t);
+    }
     for i in 0..nedges {
         let e = &edges[i * 4..];
         if (e[0] == s && e[1] == t) || (e[0] == t && e[1] == s) {
@@ -595,11 +652,15 @@ fn add_edge(
     t: i32,
     l: i32,
     r: i32,
+    index: Option<&mut Facets>,
 ) -> i32 {
     if *nedges >= max_edges {
         return EV_UNDEF;
     }
-    if find_edge(edges, *nedges, s, t) == EV_UNDEF {
+    if find_edge(edges, *nedges, s, t, index.as_deref()) == EV_UNDEF {
+        if let Some(index) = index {
+            index.insert(s, t, *nedges);
+        }
         let e = &mut edges[*nedges * 4..*nedges * 4 + 4];
         e.copy_from_slice(&[s, t, l, r]);
         *nedges += 1;
@@ -653,6 +714,7 @@ fn complete_facet(
     max_edges: usize,
     nfaces: &mut i32,
     e: usize,
+    mut index: Option<&mut Facets>,
 ) {
     const EPS: f32 = 1e-5;
     let edge = &edges[e * 4..e * 4 + 4];
@@ -664,10 +726,14 @@ fn complete_facet(
         return;
     };
     let p = |k: i32| &pts[k as usize * 3..k as usize * 3 + 3];
-    let mut pt = npts as i32;
-    let mut c = [0.0f32; 3];
-    let mut r = -1.0f32;
-    for u in 0..npts as i32 {
+    let (begin, mut pt, mut c, mut r) = index.as_ref().and_then(|i| i.resume(s, t)).unwrap_or((
+        0,
+        npts as i32,
+        [0.0f32; 3],
+        -1.0f32,
+    ));
+    let mut independent = true;
+    for u in begin..npts as i32 {
         if u == s || u == t {
             continue;
         }
@@ -685,6 +751,9 @@ fn complete_facet(
                 pt = u;
                 circum_circle(p(s), p(t), p(u), &mut c, &mut r);
             } else {
+                // This tie depends on edges already inserted in *this*
+                // rebuild. Never remember a scan past such a decision.
+                independent = false;
                 if overlap_edges(pts, edges, *nedges, s, u)
                     || overlap_edges(pts, edges, *nedges, t, u)
                 {
@@ -696,10 +765,22 @@ fn complete_facet(
         }
     }
     if pt < npts as i32 {
+        if independent && let Some(cache) = index.as_deref_mut() {
+            cache.remember(s, t, npts, pt, c, r);
+        }
         update_left_face(&mut edges[e * 4..e * 4 + 4], s, t, *nfaces);
-        let e2 = find_edge(edges, *nedges, pt, s);
+        let e2 = find_edge(edges, *nedges, pt, s, index.as_deref());
         if e2 == EV_UNDEF {
-            add_edge(edges, nedges, max_edges, pt, s, *nfaces, EV_UNDEF);
+            add_edge(
+                edges,
+                nedges,
+                max_edges,
+                pt,
+                s,
+                *nfaces,
+                EV_UNDEF,
+                index.as_deref_mut(),
+            );
         } else {
             update_left_face(
                 &mut edges[e2 as usize * 4..e2 as usize * 4 + 4],
@@ -708,9 +789,9 @@ fn complete_facet(
                 *nfaces,
             );
         }
-        let e3 = find_edge(edges, *nedges, t, pt);
+        let e3 = find_edge(edges, *nedges, t, pt, index.as_deref());
         if e3 == EV_UNDEF {
-            add_edge(edges, nedges, max_edges, t, pt, *nfaces, EV_UNDEF);
+            add_edge(edges, nedges, max_edges, t, pt, *nfaces, EV_UNDEF, index);
         } else {
             update_left_face(
                 &mut edges[e3 as usize * 4..e3 as usize * 4 + 4],
@@ -732,7 +813,11 @@ fn delaunay_hull(
     hull: &[i32],
     tris: &mut Vec<i32>,
     edges: &mut Vec<i32>,
+    mut index: Option<&mut Facets>,
 ) -> Result<(), Error> {
+    if let Some(index) = index.as_deref_mut() {
+        index.reset_edges();
+    }
     let mut nfaces = 0i32;
     let mut nedges = 0usize;
     let max_edges = npts * 10;
@@ -750,16 +835,35 @@ fn delaunay_hull(
             hull[i],
             EV_HULL,
             EV_UNDEF,
+            index.as_deref_mut(),
         );
         j = i;
     }
     let mut cur = 0usize;
     while cur < nedges {
         if edges[cur * 4 + 2] == EV_UNDEF {
-            complete_facet(pts, npts, edges, &mut nedges, max_edges, &mut nfaces, cur);
+            complete_facet(
+                pts,
+                npts,
+                edges,
+                &mut nedges,
+                max_edges,
+                &mut nfaces,
+                cur,
+                index.as_deref_mut(),
+            );
         }
         if edges[cur * 4 + 3] == EV_UNDEF {
-            complete_facet(pts, npts, edges, &mut nedges, max_edges, &mut nfaces, cur);
+            complete_facet(
+                pts,
+                npts,
+                edges,
+                &mut nedges,
+                max_edges,
+                &mut nfaces,
+                cur,
+                index.as_deref_mut(),
+            );
         }
         cur += 1;
     }
@@ -943,6 +1047,7 @@ fn build_poly_detail(
     edges: &mut Vec<i32>,
     samples: &mut Vec<i32>,
     fixes: UpstreamFixes,
+    cache_detail: bool,
 ) -> Result<usize, Error> {
     const MAX_VERTS: usize = 127;
     const MAX_TRIS: usize = 255;
@@ -1099,47 +1204,74 @@ fn build_poly_detail(
             }
         }
         let nsamples = samples.len() / 4;
-        for _ in 0..nsamples {
-            if nverts >= MAX_VERTS {
-                break;
-            }
-            let mut bestpt = [0.0f32; 3];
-            let mut bestd = 0.0f32;
-            let mut besti: Option<usize> = None;
-            ws.work((nsamples * tris.len() / 4) as u64)?;
-            for i in 0..nsamples {
-                let s = &samples[i * 4..i * 4 + 4];
-                if s[3] != 0 {
-                    continue;
+        let mut interior =
+            |mut cache: Option<&mut Refinement>, steps: usize| -> Result<bool, Error> {
+                for _ in 0..steps {
+                    if nverts >= MAX_VERTS {
+                        return Ok(false);
+                    }
+                    let mut bestpt = [0.0f32; 3];
+                    let mut bestd = 0.0f32;
+                    let mut besti: Option<usize> = None;
+                    ws.work((nsamples * tris.len() / 4) as u64)?;
+                    if let Some(c) = cache.as_deref_mut() {
+                        c.begin(tris);
+                    }
+                    for i in 0..nsamples {
+                        let s = &samples[i * 4..i * 4 + 4];
+                        if s[3] != 0 {
+                            continue;
+                        }
+                        let pt = [
+                            s[0] as f32 * sample_dist + jitter_x(i) * cs * 0.1,
+                            s[1] as f32 * chf.ch,
+                            s[2] as f32 * sample_dist + jitter_y(i) * cs * 0.1,
+                        ];
+                        if tris.is_empty() {
+                            continue;
+                        }
+                        let d = match cache.as_deref_mut() {
+                            Some(c) => c.distance(i, &pt, &verts[..nverts * 3], tris),
+                            None => dist_to_tri_mesh(&pt, &verts[..nverts * 3], tris),
+                        };
+                        if d < 0.0 {
+                            continue;
+                        }
+                        if d > bestd {
+                            bestd = d;
+                            besti = Some(i);
+                            bestpt = pt;
+                        }
+                    }
+                    let Some(besti) = besti else {
+                        return Ok(false);
+                    };
+                    if bestd <= sample_max_error {
+                        return Ok(false);
+                    }
+                    samples[besti * 4 + 3] = 1;
+                    verts[nverts * 3..nverts * 3 + 3].copy_from_slice(&bestpt);
+                    nverts += 1;
+                    delaunay_hull(
+                        ws,
+                        nverts,
+                        &verts[..nverts * 3],
+                        hull,
+                        tris,
+                        edges,
+                        cache.as_deref_mut().map(|c| &mut c.facets),
+                    )?;
                 }
-                let pt = [
-                    s[0] as f32 * sample_dist + jitter_x(i) * cs * 0.1,
-                    s[1] as f32 * chf.ch,
-                    s[2] as f32 * sample_dist + jitter_y(i) * cs * 0.1,
-                ];
-                if tris.is_empty() {
-                    continue;
-                }
-                let d = dist_to_tri_mesh(&pt, &verts[..nverts * 3], tris);
-                if d < 0.0 {
-                    continue;
-                }
-                if d > bestd {
-                    bestd = d;
-                    besti = Some(i);
-                    bestpt = pt;
-                }
-            }
-            let Some(besti) = besti else {
-                break;
+                Ok(true)
             };
-            if bestd <= sample_max_error {
-                break;
+        // Most flat polygons finish in one pass. Only prepare the cache
+        // after an insertion, when another triangulation is needed.
+        if cache_detail && nsamples >= 12 {
+            if interior(None, 1)? {
+                refine::cached(|cache| interior(cache, nsamples - 1))?;
             }
-            samples[besti * 4 + 3] = 1;
-            verts[nverts * 3..nverts * 3 + 3].copy_from_slice(&bestpt);
-            nverts += 1;
-            delaunay_hull(ws, nverts, &verts[..nverts * 3], hull, tris, edges)?;
+        } else {
+            interior(None, nsamples)?;
         }
     }
     if tris.len() / 4 > MAX_TRIS {
@@ -1431,7 +1563,15 @@ mod allocation_tests {
         let mut tris = Vec::new();
         let mut edges = Vec::new();
         assert_eq!(
-            delaunay_hull(&mut ws, 3, &[0.; 9], &[0, 1, 2], &mut tris, &mut edges),
+            delaunay_hull(
+                &mut ws,
+                3,
+                &[0.; 9],
+                &[0, 1, 2],
+                &mut tris,
+                &mut edges,
+                None
+            ),
             Err(Error::LimitExceeded)
         );
         assert_eq!(edges.capacity(), 0);

@@ -76,6 +76,11 @@ fn vec_of<T: Clone>(n: usize, v: T) -> Result<Vec<T>, Error> {
 }
 
 impl NodePool {
+    pub(super) fn reserved_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<Node>()
+            + (self.first.capacity() + self.next.capacity()) * size_of::<u16>()
+    }
+
     pub fn new(max_nodes: usize, hash_size: usize) -> Result<NodePool, Error> {
         Ok(NodePool {
             nodes: vec_of(max_nodes, Node::default())?,
@@ -97,8 +102,24 @@ impl NodePool {
     }
 
     pub fn clear(&mut self) {
-        self.first.fill(NULL_IDX);
-        self.count = 0;
+        if self.count != 0 {
+            self.first.fill(NULL_IDX);
+            self.count = 0;
+        }
+    }
+
+    // Only the scheduler uses this, between independent sliced searches.
+    // Nodes are prepended to their buckets, so reverse allocation order
+    // always removes the current head even if every hash collides.
+    pub(super) fn discard_batch(&mut self) -> bool {
+        let keep = self.count.saturating_sub(32);
+        for i in (keep..self.count).rev() {
+            let bucket = self.bucket(self.nodes[i].id);
+            debug_assert_eq!(usize::from(self.first[bucket]), i);
+            self.first[bucket] = self.next[i];
+        }
+        self.count = keep;
+        keep == 0
     }
 
     /// A new empty pool with this pool's node and hash sizes.
@@ -201,6 +222,10 @@ pub(crate) struct NodeQueue {
 }
 
 impl NodeQueue {
+    pub(super) fn reserved_bytes(&self) -> usize {
+        self.heap.capacity() * size_of::<Entry>()
+    }
+
     pub fn new(n: usize) -> Result<NodeQueue, Error> {
         let mut heap = Vec::new();
         heap.try_reserve_exact(n + 1)

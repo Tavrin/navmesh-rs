@@ -17,7 +17,9 @@
 
 use crate::Limits;
 
-/// A work allowance, spent one expansion at a time (not in recastnavigation).
+/// A work allowance, usually spent one expansion at a time (not in recastnavigation).
+/// Detour's `PathScheduler` also charges turns for incremental finalization
+/// and stale jobs. Its frame report breaks down the work.
 ///
 /// A budget never goes over its limit: a charge that would exceed it is refused
 /// and the operation stops before doing that work, so after any call
@@ -40,7 +42,7 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// A budget of `max_work` expansions.
+    /// A budget of `max_work` work units.
     pub const fn new(max_work: u64) -> Self {
         Budget {
             limit: max_work,

@@ -621,7 +621,7 @@ impl CrowdWorld {
     fn profile_search(
         &self,
         nav: &NavMesh,
-    ) -> Result<Option<&crate::detour::query::DetachedQuery>, Error> {
+    ) -> Result<Option<&crate::detour::query::QueryStorage>, Error> {
         if !has_running_search(&self.pathq) {
             return Ok(None);
         }

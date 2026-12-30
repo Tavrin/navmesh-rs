@@ -1,6 +1,6 @@
 //! Live-mesh corridor refinement without tile snapshots.
 use super::{SectorKey, SectorParams};
-use crate::detour::query::DetachedQuery;
+use crate::detour::query::QueryStorage;
 use crate::detour::{DefaultFilter, MeshTile, NavMesh, Poly, PolyRef, QueryFilter, Status};
 use crate::{Budget, Error, Progress};
 use alloc::vec::Vec;
@@ -53,7 +53,7 @@ impl QueryFilter for WindowFilter {
 /// their status bits and must not be treated as a completed window.
 #[non_exhaustive]
 pub struct CorridorWindow {
-    query: Option<DetachedQuery>,
+    query: Option<QueryStorage>,
     filter: WindowFilter,
     owner: alloc::sync::Arc<()>,
     epoch: u64,
@@ -91,7 +91,7 @@ impl CorridorWindow {
                 return Err(Error::InvalidInput("window endpoint outside filter"));
             }
         }
-        let mut query = DetachedQuery::new(nav, max_nodes)?.attach(nav);
+        let mut query = QueryStorage::new(nav, max_nodes)?.attach(nav);
         let status = query.init_sliced_find_path(
             start.polygon,
             goal.polygon,
