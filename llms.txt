@@ -2,17 +2,17 @@
 
 > Pure Rust navigation mesh generation, pathfinding, crowds and obstacle carving. Import `navmesh_rs` with Rust 1.88 or later.
 
-## Available in 0.2.6
+## Available in 0.2.7
 
-- [Choose Cargo features](README.md#features) and check the [released API](https://docs.rs/navmesh-rs/0.2.6/navmesh_rs/). Disabling defaults changes polygon references to 32-bit unless you add `polyref64`. Match the tile producer.
+- [Choose Cargo features](README.md#features) and check the [released API](https://docs.rs/navmesh-rs/0.2.7/navmesh_rs/). Disabling defaults changes polygon references to 32-bit unless you add `polyref64`. Match the tile producer.
 - [Bake triangles](src/bake.rs) with `bake::Input`, `bake::tiles` and `BakedTiles::into_navmesh`. Enable `recast` and `detour`. Use `BakeJob` for [incremental builds](README.md#incremental-baking-for-large-worlds).
-- [Compare heightfield rasterization](https://github.com/Tavrin/meshoptimizer-rs/tree/d7ee09de1d6e965130d629cec12b1ab9066eeceb/rust-asset-benchmarks) for published `navmesh-rs 0.2.6` and `rerecast 1.0.0`. This covers one baking stage on 8,192 triangles. See the unreleased workload below for route latency.
+- [Compare heightfield rasterization](https://github.com/Tavrin/meshoptimizer-rs/tree/d7ee09de1d6e965130d629cec12b1ab9066eeceb/rust-asset-benchmarks) for published `navmesh-rs 0.2.6` and `rerecast 1.0.0`. This covers one baking stage on 8,192 triangles. See the streaming workload below for route latency.
 - [Find a route](src/detour/query.rs) with `detour::NavMeshQuery`. Resolve both endpoints with `find_nearest_poly`, check for zero refs, call `find_path` and inspect `Status` before `find_straight_path`.
 - [Slice one path](README.md#one-sliced-search) with `init_sliced_find_path`, `update_sliced_find_path` and `finalize_sliced_find_path` on one borrowed query.
 - [Stream tiles](src/detour/navmesh/stream.rs) with `detour::prepare_tile`, `NavMesh::commit` and `unload_tile`. Check `ref_state`. See [reports](docs/REPORTS.md) for missing borders.
 - [Steer agents](src/crowd/mod.rs) with `crowd::Crowd`. See [replanning](docs/CROWD-REPLANNING.md), [gates and cost zones](docs/DYNAMIC-MODIFIERS.md) and [obstacle carving](README.md#dynamic-obstacles).
 
-## Unreleased in this checkout
+## Scheduling and rebaking in 0.2.7
 
 - [Interleave point and radius searches](examples/detached_jobs.rs) with [`detour::DetachedQuery`](src/detour/detached.rs). Choose `attach` or `attach_streaming` throughout a job. On `Error::MeshChanged` discard tokens, reset storage and resolve new endpoints.
 - [Schedule a burst of paths](examples/path_frames.rs) with [`detour::PathScheduler`](src/detour/scheduler.rs). Submit, advance with `Budget`, read `result`, then `remove`. Remove stale jobs before resubmitting. Change the filter revision when pass decisions or costs change.

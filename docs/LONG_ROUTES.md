@@ -1,15 +1,15 @@
 # Long-route measurement
 
-For a single path in 0.2.6, see [sliced A*](../README.md#one-sliced-search).
+For a single path in 0.2.7, see [sliced A*](../README.md#one-sliced-search).
 For routing through sector summaries, see [directed routes](#directed-routes).
-The unreleased [`detour::PathScheduler`](../README.md#sharing-a-frame-budget-across-paths)
+The [`detour::PathScheduler`](../README.md#sharing-a-frame-budget-across-paths)
 shares work across independent jobs, including path reconstruction. Its
 [frame workload](../examples/path_frames.rs) measures that scheduler separately.
 
 ## Streaming bursts and corridor repair
 
 Run [streaming_routes](../examples/streaming_routes.rs) from this checkout
-with the unreleased `detour` scheduler.
+with the `detour` scheduler.
 
 ```sh
 cargo run --locked --release -p navmesh-rs --no-default-features --features std,detour --example streaming_routes

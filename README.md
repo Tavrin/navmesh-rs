@@ -5,38 +5,36 @@ tiles and steer crowds around moving obstacles. `navmesh-rs` brings Recast,
 Detour, DetourCrowd and DetourTileCache from
 [recastnavigation](https://github.com/recastnavigation/recastnavigation) to pure Rust.
 
-| Task | Start with | Cargo features | Availability |
-|---|---|---|---|
-| [Bake triangles into tiles](#tiled-baking) | `bake::tiles`, `BakedTiles::into_navmesh` | `recast`, `detour` | 0.2.6 |
-| [Find a path and turn it into waypoints](#usage) | `detour::NavMeshQuery`, `find_path`, `find_straight_path` | `detour` | 0.2.6 |
-| [Spread A* over frames](#one-sliced-search) | `NavMeshQuery::init_sliced_find_path` | `detour` | 0.2.6 |
-| [Stream tiles and check references](#streaming-tiles) | `detour::prepare_tile`, `NavMesh::commit`, `ref_state` | `detour` | 0.2.6 |
-| [Move agents](#crowd) | `crowd::Crowd` | `crowd` | 0.2.6 |
-| [Carve obstacles](#dynamic-obstacles) or [toggle gates](docs/DYNAMIC-MODIFIERS.md) | `tilecache::TileCache` or `dynamic::DynamicLayer` | `tilecache` or `dynamic` | 0.2.6 |
-| [Edit tiles between search steps](#path-jobs-across-frames-unreleased) | `detour::DetachedQuery` | `detour` | Unreleased |
-| [Share a frame budget across paths](#sharing-a-frame-budget-across-paths) | `detour::PathScheduler` | `detour` | Unreleased |
-| [Guide many fresh paths through a tiled world](#guiding-fresh-paths) | `detour::RouteGuide`, `PathScheduler::submit_guided` | `detour` | Unreleased |
-| [Route a group across weighted terrain](#sharing-a-destination) | `detour::GoalGuide`, `GoalGuideBuilder`, `PathScheduler::submit_to_goal` | `detour` | Unreleased |
-| [Route while a guide builds](#routing-before-a-guide-is-ready) | `PathScheduler::submit_to_goal_slot`, `boost_urgent`, `advance_with_goals` | `detour` | Unreleased |
-| [Get earlier routes or replan after an edit](#replanning-after-an-edit) | `PathScheduler::set_quantum`, `submit_repair` | `detour` | Unreleased |
-| [Reuse buffers for rebakes](#repeated-tile-builds-unreleased) | `recast::BuildScratch`, `bake::tiles_with_scratch` | `recast`, `detour` | Unreleased |
+| Task | Start with | Cargo features |
+|---|---|---|
+| [Bake triangles into tiles](#tiled-baking) | `bake::tiles`, `BakedTiles::into_navmesh` | `recast`, `detour` |
+| [Find a path and turn it into waypoints](#usage) | `detour::NavMeshQuery`, `find_path`, `find_straight_path` | `detour` |
+| [Spread A* over frames](#one-sliced-search) | `NavMeshQuery::init_sliced_find_path` | `detour` |
+| [Stream tiles and check references](#streaming-tiles) | `detour::prepare_tile`, `NavMesh::commit`, `ref_state` | `detour` |
+| [Move agents](#crowd) | `crowd::Crowd` | `crowd` |
+| [Carve obstacles](#dynamic-obstacles) or [toggle gates](docs/DYNAMIC-MODIFIERS.md) | `tilecache::TileCache` or `dynamic::DynamicLayer` | `tilecache` or `dynamic` |
+| [Edit tiles between search steps](#path-jobs-across-frames) | `detour::DetachedQuery` | `detour` |
+| [Share a frame budget across paths](#sharing-a-frame-budget-across-paths) | `detour::PathScheduler` | `detour` |
+| [Guide many fresh paths through a tiled world](#guiding-fresh-paths) | `detour::RouteGuide`, `PathScheduler::submit_guided` | `detour` |
+| [Route a group across weighted terrain](#sharing-a-destination) | `detour::GoalGuide`, `GoalGuideBuilder`, `PathScheduler::submit_to_goal` | `detour` |
+| [Route while a guide builds](#routing-before-a-guide-is-ready) | `PathScheduler::submit_to_goal_slot`, `boost_urgent`, `advance_with_goals` | `detour` |
+| [Get earlier routes or replan after an edit](#replanning-after-an-edit) | `PathScheduler::set_quantum`, `submit_repair` | `detour` |
+| [Reuse buffers for rebakes](#repeated-tile-builds) | `recast::BuildScratch`, `bake::tiles_with_scratch` | `recast`, `detour` |
 
-[0.2.6 API reference](https://docs.rs/navmesh-rs/0.2.6/navmesh_rs/) ·
+[0.2.7 API reference](https://docs.rs/navmesh-rs/0.2.7/navmesh_rs/) ·
 [Cargo features](#features) · [Task index for coding agents](llms.txt)
 
 ## Install
 
 ```toml
 [dependencies]
-navmesh-rs = "0.2.6"
+navmesh-rs = "0.2.7"
 ```
 
 Import `navmesh_rs` in Rust 1.88 or later. Default features include baking,
 queries, crowds, obstacle carving and 64-bit polygon references.
 
-**Unreleased APIs require this checkout.** For a local consumer, use a Cargo
-path dependency pointing at the directory containing this crate's `Cargo.toml`.
-Run the example commands below from the repository root.
+Run the examples from the [v0.2.7 repository root](https://github.com/Tavrin/navmesh-rs/tree/v0.2.7).
 
 Upgrading from 0.1? Update the version requirement and construct `RaycastHit`
 with `RaycastHit::default()`. The struct gained an `edge` field and is now
@@ -120,7 +118,7 @@ for points an agent can follow. Check the returned `Status` for
 
 ### One sliced search
 
-In 0.2.6, keep a `NavMeshQuery` borrowing the same mesh throughout the job.
+For a mesh that stays unchanged, keep a `NavMeshQuery` borrowing the same mesh throughout the job.
 
 1. Call `init_sliced_find_path` with the resolved endpoints and filter.
 2. While `status.is_in_progress()`, call `update_sliced_find_path(max_iter, &filter)`
@@ -129,11 +127,11 @@ In 0.2.6, keep a `NavMeshQuery` borrowing the same mesh throughout the job.
    for corridor reconstruction. Inspect the final status even on success.
 
 For a mesh that changes between frames, see
-[detached jobs](#path-jobs-across-frames-unreleased).
+[detached jobs](#path-jobs-across-frames).
 
 ## Streaming tiles
 
-In 0.2.6, create a tiled mesh with `detour::NavMesh::new` and `NavMeshParams`.
+Create a tiled mesh with `detour::NavMesh::new` and `NavMeshParams`.
 Install bytes directly with `add_tile` or split the work across threads.
 
 1. Prepare bytes on a worker with `detour::prepare_tile` using the mesh
@@ -150,7 +148,7 @@ partial path means a search reached a known unloaded border. Load the
 needed tiles and retry before deciding the goal is unreachable. See
 [diagnostic reports](docs/REPORTS.md) for identifying the missing columns.
 
-## Path jobs across frames (unreleased)
+## Path jobs across frames
 
 The [detached jobs example](examples/detached_jobs.rs) interleaves a sliced A*
 path and a polygon radius search, closes a gate between frames, cancels both
@@ -427,7 +425,7 @@ With `recast` and `detour`, use `bake::tiles` for serial builds. Enable
 `parallel` to run `bake::tiles_parallel` on Rayon workers.
 
 ```toml
-navmesh-rs = { version = "0.2.6", features = ["parallel"] }
+navmesh-rs = { version = "0.2.7", features = ["parallel"] }
 ```
 
 ```rust
@@ -457,7 +455,7 @@ Setup has its own workspace budget. Retained output and concurrent tiles add to
 memory use, and Rayon's scheduler allocations are outside these budgets.
 Leave `parallel` off for wasm and `no_std` builds.
 
-### Repeated tile builds (unreleased)
+### Repeated tile builds
 
 Keep one `recast::BuildScratch` per worker when rebaking changing geometry.
 A serial worker can reuse its buffers across calls.
@@ -683,7 +681,7 @@ along with the needed modules. To read tiles baked with default settings,
 keep `polyref64` enabled. The reference width changes the tile byte format.
 
 ```toml
-navmesh-rs = { version = "0.2.6", default-features = false, features = ["libm", "detour", "polyref64"] }
+navmesh-rs = { version = "0.2.7", default-features = false, features = ["libm", "detour", "polyref64"] }
 ```
 
 ## Verification and compatibility

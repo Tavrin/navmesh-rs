@@ -587,7 +587,7 @@ Results at the commit that added it:
 
 ## Work budgets
 
-The measurements below cover query and crowd budgets. The unreleased
+The measurements below cover query and crowd budgets. The
 [`PathScheduler`](../README.md#sharing-a-frame-budget-across-paths) also
 charges one turn per partial path border check, emitted polygon or failed job.
 [Scheduler tests](../tests/path_scheduler.rs) cover turn accounting, cancellation,
