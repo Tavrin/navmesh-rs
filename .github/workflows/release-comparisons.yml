@@ -1,0 +1,70 @@
+name: Release comparisons
+on:
+  push:
+    branches: [ci/parity-0.2.7]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        bits: [32, 64]
+    env:
+      WIDTH: ${{ matrix.bits }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: git diff --exit-code c95afd16406f3097488200af0d8e487be98a774d HEAD -- . ':!.github/workflows/release-comparisons.yml'
+      - uses: actions/checkout@v4
+        with:
+          repository: recastnavigation/recastnavigation
+          ref: 9f4ce64458dfae86e1239c525ddc219c4e9e06f1
+          path: upstream
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build both implementations and prepare the pinned meshes
+        run: |
+          cmake -S reference/harness -B "$RUNNER_TEMP/cpp" -DRECAST_SOURCE_DIR="$PWD/upstream"
+          oracle=nav_oracle
+          args=()
+          if [[ $WIDTH == 64 ]]; then oracle=nav_oracle64; else args+=(--no-default-features); fi
+          cmake --build "$RUNNER_TEMP/cpp" --parallel 2 --target "$oracle"
+          export NAV_CORPUS_DIR=$RUNNER_TEMP/meshes
+          bash reference/corpus/fetch.sh "$RUNNER_TEMP/cpp/$oracle"
+          echo "NAV_CORPUS_DIR=$NAV_CORPUS_DIR" >> "$GITHUB_ENV"
+          echo "NAV_ORACLE=$RUNNER_TEMP/cpp/$oracle" >> "$GITHUB_ENV"
+          cargo build --locked --release -p navmesh-parity --bins "${args[@]}"
+      - name: Compare all records and check repeatability
+        run: |
+          mkdir -p results "$RUNNER_TEMP/cases"
+          cases=(reference/cases/*.case)
+          test "${#cases[@]}" -eq 21
+          bad=0
+          cd "$RUNNER_TEMP/cases"
+          for file in "${cases[@]}"; do
+            name=$(basename "$file" .case)
+            f="$GITHUB_WORKSPACE/$file"
+            port="$GITHUB_WORKSPACE/target/release/nav-port"
+            compare="$GITHUB_WORKSPACE/target/release/nav-parity"
+            dest="$GITHUB_WORKSPACE/results"
+            echo "Comparing $name"
+            "$NAV_ORACLE" bake "$f" --records oracle.navrec > /dev/null
+            "$port" bake "$f" --records rust.navrec > /dev/null
+            "$port" bake "$f" --records repeat.navrec > /dev/null
+            cmp rust.navrec repeat.navrec
+            "$compare" diff oracle.navrec rust.navrec > "$dest/$name.txt" || bad=1
+            tail -1 "$dest/$name.txt"
+            sha256sum rust.navrec > "$dest/$name.sha256"
+          done
+          exit "$bad"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: records-${{ matrix.bits }}
+          path: results/
+          if-no-files-found: warn
