@@ -469,6 +469,7 @@ impl<'a> NavMeshQuery<'a> {
         start_ref: PolyRef,
         pos: &[f32; 3],
     ) -> Result<(), Error> {
+        self.check_pool_available()?;
         self.node_pool.clear();
         self.open_list.clear();
         let sn = self

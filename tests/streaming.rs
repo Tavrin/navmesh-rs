@@ -238,6 +238,74 @@ fn answers(nav: &NavMesh) -> Vec<f32> {
 }
 
 #[test]
+fn unloading_unlinks_portals_hidden_by_later_layers() {
+    let mut nav = NavMesh::new(&params(64)).expect("layered world");
+    let bottom = commit(&mut nav, quad(0, 0, 0));
+    let right = commit(&mut nav, quad(1, 0, 0));
+    let linked = |nav: &NavMesh| {
+        let (tile, poly) = nav.tile_and_poly_by_ref(bottom).expect("bottom");
+        let mut cursor = poly.first_link;
+        while cursor != detour::NULL_LINK {
+            let link = tile.links[cursor as usize];
+            if link.r#ref == right {
+                return true;
+            }
+            cursor = link.next;
+        }
+        false
+    };
+    assert!(linked(&nav));
+    for layer in 1i32..=32 {
+        let mut bytes = quad(0, 0, 0);
+        bytes[16..20].copy_from_slice(&layer.to_le_bytes());
+        commit(&mut nav, bytes);
+    }
+    assert!(linked(&nav));
+    nav.remove_tile(right).expect("remove original neighbor");
+    assert!(!linked(&nav));
+    commit(&mut nav, quad(4, 4, 0));
+    assert!(!linked(&nav));
+}
+
+#[test]
+fn sparse_keyed_columns_distinguish_parked_tiles_across_page_edges() {
+    let opts = SlotPolicy::Keyed {
+        origin: [0, 0],
+        width: 2,
+        height: 1,
+        max_layers: 3073,
+    };
+    let mut nav =
+        NavMesh::with_policy(&params(6146), Limits::UNLIMITED, opts).expect("sparse grid");
+    let layer = |nav: &mut NavMesh, x: i32, i: i32| {
+        let mut bytes = quad(x, 0, 0);
+        bytes[16..20].copy_from_slice(&i.to_le_bytes());
+        commit(nav, bytes)
+    };
+    let left = layer(&mut nav, 0, 3072);
+    let right = layer(&mut nav, 1, 0);
+    let high = layer(&mut nav, 1, 3072);
+    assert_eq!(
+        nav.tiles_at(1, 0, 10),
+        vec![
+            nav.decode_poly_id_tile(high) as usize,
+            nav.decode_poly_id_tile(right) as usize
+        ]
+    );
+    nav.unload_tile(left).expect("park left");
+    assert!(nav.is_column_unloaded(0, 0));
+    assert!(!nav.is_column_unloaded(1, 0));
+    assert!(nav.tiles_at(0, 0, 10).is_empty());
+    nav.unload_tile(high).expect("park last layer");
+    assert!(nav.is_column_unloaded(1, 0));
+    assert!(!nav.is_column_unloaded(2, 0));
+    assert_eq!(
+        nav.tiles_at(1, 0, 10),
+        vec![nav.decode_poly_id_tile(right) as usize]
+    );
+}
+
+#[test]
 fn keyed_layer_ties_match_canonical_sequential_queries() {
     let p = params(8);
     let policy = SlotPolicy::Keyed {
@@ -979,7 +1047,11 @@ fn global_landing_layers_have_canonical_endpoints_and_link_order() {
         detour::create_nav_mesh_data(&NavMeshCreateParams {
             verts: &[0, 0, 0, 0, 0, 10, 10, 0, 10, 10, 0, 0],
             vert_count: 4,
-            polys: &[0, 1, 2, 3, 0xffff, 0xffff, 0, 0, 0, 0, 0, 0],
+            // No internal neighbors. Zero would point all four edges
+            // back to this polygon and consume the landing link slots.
+            polys: &[
+                0, 1, 2, 3, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+            ],
             poly_flags: &[1],
             poly_areas: &[0],
             poly_count: 1,
@@ -1070,6 +1142,41 @@ fn global_landing_layers_have_canonical_endpoints_and_link_order() {
         a.off_mesh_connection_poly_end_points(owner, owner | 1),
         b.off_mesh_connection_poly_end_points(owner, owner | 1)
     );
+    // Looking up a reciprocal landing must also work in either half
+    // of the sorted portal list while discovery is compacting duplicates.
+    let f = DefaultFilter::default();
+    let to = [5., 0., 5.];
+    let mut builder = detour::GoalGuideBuilder::new(&a, owner, &to, &f, 6).expect("guide");
+    for _ in 0..512 {
+        if builder
+            .advance(&a, &mut Budget::new(1))
+            .expect("step")
+            .is_done()
+        {
+            break;
+        }
+    }
+    let table = std::sync::Arc::new(builder.finish(&a).expect("finished guide"));
+    assert_eq!(table.portals(), 6);
+    let mut scheduler = detour::PathScheduler::new(&a, 1, 3).expect("scheduler");
+    for layer in 0..2 {
+        let start = a.tile_ref(a.tile_index_at(10, 0, layer).expect("landing"));
+        let from = [105., layer as f32 * 0.25, 5.];
+        let h = scheduler
+            .submit_to_goal(&a, start, owner, &from, &to, &f, 0, &table)
+            .expect("submit");
+        let s = scheduler.advance(&a, &f, 0, &mut Budget::new(3));
+        assert_eq!(s.goal_routes, 1);
+        assert_eq!(
+            scheduler
+                .result(&a, 0, &h)
+                .expect("result")
+                .expect("ready")
+                .path,
+            [start, owner | 1, owner]
+        );
+        scheduler.remove(&h).expect("remove");
+    }
     let r = a.tile_ref(a.tile_index_at(10, 0, 1).expect("landing"));
     let u = a.unload_tile(r).expect("unload winner");
     commit(&mut a, u.bytes);

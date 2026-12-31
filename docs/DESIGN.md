@@ -1,10 +1,9 @@
 # Design: a pure-Rust port of recastnavigation
 
-This is the design the port follows. Recast, Detour, DetourCrowd and DetourTileCache are ported;
-the tiled bake extension is available; other extensions below remain plans. Where this document
-describes something not built yet (solo bake helper, `'MSET'` sets, big-endian tile reading, `serde`), it is the plan,
-not the current API; the README and the crate documentation describe what exists, and
-`docs/VERIFICATION.md` what is checked.
+This document records the original design, estimates and alternatives. For
+current API availability and Cargo features, use the [README](../README.md).
+The [task index](../llms.txt) links to the implementations and runnable examples.
+[Verification](VERIFICATION.md) records the cases and platforms checked.
 
 ## 1. Goal and scope
 

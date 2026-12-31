@@ -62,7 +62,9 @@ pub enum Error {
     /// A tile lies outside a keyed navmesh's grid (not in recastnavigation).
     TileOutsideGrid,
     /// A resumable or sliced search was continued after a tile it had touched was
-    /// unloaded or removed, or after a runtime link edit. Restart the search.
+    /// unloaded or removed, or after a runtime link edit. Checked detached
+    /// queries also reject a different mesh or a changed mesh or filter
+    /// revision. Restart the search.
     MeshChanged,
     /// The call was stopped by its [`CancelToken`] (not in recastnavigation).
     Cancelled,

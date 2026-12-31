@@ -30,7 +30,7 @@ use core::fmt;
 
 use crate::common::{floorf, fmax, fmin};
 use crate::detour::{self, NavMesh, NavMeshCreateParams, NavMeshParams};
-use crate::recast::{self, Config};
+use crate::recast::{self, BuildScratch, Config};
 use crate::{Error, Limits, UpstreamFixes, Workspace};
 
 mod links;
@@ -560,6 +560,7 @@ fn validate_links(input: &Input<'_>, ws: &mut Workspace) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(test)]
 fn build_tile(
     input: &Input<'_>,
     c: &BakeConfig,
@@ -569,10 +570,11 @@ fn build_tile(
     key: TileKey,
     origin: [f32; 3],
 ) -> TileResult {
-    build_tile_counted(input, c, cfg, bucket, volume_bucket, key, origin).0
+    build_tile_counted(input, c, cfg, bucket, volume_bucket, key, origin, None).0
 }
 
 /// Builds one tile from a borrowed input; also returns the work the tile charged.
+#[allow(clippy::too_many_arguments)]
 fn build_tile_counted(
     input: &Input<'_>,
     c: &BakeConfig,
@@ -581,6 +583,7 @@ fn build_tile_counted(
     volume_bucket: &[usize],
     key: TileKey,
     origin: [f32; 3],
+    mut scratch: Option<&mut BuildScratch>,
 ) -> (TileResult, u64) {
     let mut task = TileTask::new(
         c,
@@ -597,7 +600,7 @@ fn build_tile_counted(
         None,
     );
     loop {
-        match task.advance() {
+        match task.advance_in(scratch.as_deref_mut()) {
             Ok(Advance::More) => {}
             Ok(Advance::Done(data, report)) => {
                 let work = task.work_used();
@@ -615,7 +618,7 @@ pub fn tiles(
     config: &BakeConfig,
     ws: &mut Workspace,
 ) -> Result<BakedTiles, BakeError> {
-    bake(input, config, ws, false)
+    bake(input, config, ws, false, &mut [])
 }
 
 /// Bakes tiles concurrently with the `parallel` feature, using the current rayon
@@ -627,15 +630,53 @@ pub fn tiles_parallel(
     config: &BakeConfig,
     ws: &mut Workspace,
 ) -> Result<BakedTiles, BakeError> {
-    bake(input, config, ws, true)
+    bake(input, config, ws, true, &mut [])
+}
+
+/// Like [`tiles`], reusing storage between tiles and successive calls.
+/// Finite [`BakeConfig::max_total_bytes`] additionally reserves the scratch
+/// cap before setup. Warm calls charge the same per-tile budgets as cold ones.
+pub fn tiles_with_scratch(
+    input: &Input<'_>,
+    config: &BakeConfig,
+    ws: &mut Workspace,
+    scratch: &mut BuildScratch,
+) -> Result<BakedTiles, BakeError> {
+    bake(input, config, ws, false, core::slice::from_mut(scratch))
+}
+
+/// Like [`tiles_parallel`], splitting row-major tiles into contiguous groups
+/// with exclusive scratch per group. Parallelism is limited by the number of
+/// supplied buffers and the current Rayon pool. An empty slice uses the
+/// ordinary builder. Without `parallel` the first buffer handles all tiles.
+/// A finite aggregate budget reserves the sum of all supplied scratch caps
+/// before setup, even for idle workers.
+pub fn tiles_parallel_with_scratch(
+    input: &Input<'_>,
+    config: &BakeConfig,
+    ws: &mut Workspace,
+    scratch: &mut [BuildScratch],
+) -> Result<BakedTiles, BakeError> {
+    bake(input, config, ws, true, scratch)
 }
 
 fn bake(
     input: &Input<'_>,
-    c: &BakeConfig,
+    config: &BakeConfig,
     ws: &mut Workspace,
     parallel: bool,
+    scratch: &mut [BuildScratch],
 ) -> Result<BakedTiles, BakeError> {
+    let mut budget = *config;
+    if budget.max_total_bytes != usize::MAX {
+        for s in scratch.iter() {
+            budget.max_total_bytes = budget
+                .max_total_bytes
+                .checked_sub(s.max_retained_bytes())
+                .ok_or(Error::LimitExceeded)?;
+        }
+    }
+    let c = &budget;
     // Also enforce the aggregate ceiling during setup, before its allocations.
     let setup_limits = ws.limits();
     let mut capped = setup_limits;
@@ -650,7 +691,11 @@ fn bake(
         .checked_mul(core::mem::size_of::<Tile>() + core::mem::size_of::<TileResult>())
         .and_then(|n| n.checked_add(ws.usage().bytes))
         .ok_or(Error::SizeOverflow)?;
-    check_total_bytes(c, slot_bytes, p.configs.len(), worker_count(parallel))?;
+    let mut workers = worker_count(parallel);
+    if !scratch.is_empty() {
+        workers = workers.min(scratch.len());
+    }
+    check_total_bytes(c, slot_bytes, p.configs.len(), workers)?;
     work(ws, p.configs.len())?;
     let mut output = ws.vec_with_capacity::<Tile>(p.configs.len())?;
     // Slots are allocated fallibly and byte-charged before rayon sees them.
@@ -667,9 +712,9 @@ fn bake(
         let i = i32::try_from(i).map_err(|_| Error::SizeOverflow)?;
         Ok((i % columns, i / columns))
     };
-    let build = |i: usize| -> TileResult {
+    let build = |i: usize, buffers: Option<&mut BuildScratch>| -> TileResult {
         let (x, y) = coord(i)?;
-        build_tile(
+        build_tile_counted(
             input,
             c,
             &p.configs[i],
@@ -677,9 +722,36 @@ fn bake(
             &p.volume_buckets[i],
             TileKey { x, z: y },
             p.params.orig,
+            buffers,
         )
+        .0
     };
-    fill_results(&mut results, parallel, build);
+    if scratch.is_empty() {
+        fill_results(&mut results, parallel, |i| build(i, None));
+    } else {
+        let chunk = results.len().div_ceil(workers).max(1);
+        let run = |(group, (slots, storage)): (usize, (&mut [TileResult], &mut BuildScratch))| {
+            for (offset, slot) in slots.iter_mut().enumerate() {
+                *slot = build(group * chunk + offset, Some(storage));
+                if slot.is_err() {
+                    break;
+                }
+            }
+        };
+        #[cfg(feature = "parallel")]
+        if parallel {
+            use rayon::prelude::*;
+            results
+                .par_chunks_mut(chunk)
+                .zip(scratch.par_iter_mut())
+                .enumerate()
+                .for_each(run);
+        } else {
+            run((0, (&mut results, &mut scratch[0])));
+        }
+        #[cfg(not(feature = "parallel"))]
+        run((0, (&mut results, &mut scratch[0])));
+    }
     for (i, result) in results.into_iter().enumerate() {
         let (x, y) = coord(i)?;
         let (data, triangulation, links) = result.map_err(|error| BakeError {
@@ -932,6 +1004,7 @@ mod tests {
                     &p.volume_buckets[i],
                     TileKey { x: i as i32, z: 0 },
                     p.params.orig,
+                    None,
                 );
                 let data = data.unwrap();
                 assert!(data.0.is_some());

@@ -27,6 +27,7 @@ mod heightfield;
 mod layers;
 mod mesh;
 mod region;
+mod scratch;
 
 #[cfg(feature = "detour")]
 pub(crate) use area::point_in_area_polygon;
@@ -45,6 +46,7 @@ pub use mesh::{PolyMesh, TriangulationReport};
 pub use region::{
     build_distance_field, build_layer_regions, build_regions, build_regions_monotone,
 };
+pub use scratch::{BuildScratch, ScratchStats};
 
 use crate::common::{cosf, v3, vcross, vmax, vmin, vnormalize, vsub};
 use crate::{Error, Workspace};

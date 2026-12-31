@@ -1,6 +1,6 @@
 //! Budgeted sliced path queue, translated from DetourPathQueue.cpp; see NOTICE.
 use super::*;
-use crate::detour::query::DetachedQuery;
+use crate::detour::query::QueryStorage;
 
 #[derive(Clone, Copy)]
 pub(super) struct MeshSource<'a> {
@@ -44,7 +44,7 @@ pub struct PathQueue {
     pub(super) head: usize,
     pub(super) next: u32,
     pub(super) max_path: usize,
-    pub(super) query: Option<DetachedQuery>,
+    pub(super) query: Option<QueryStorage>,
 }
 impl PathQueue {
     /// Allocates queue paths and the sliced-search node pool.
@@ -94,7 +94,7 @@ impl PathQueue {
             head: 0,
             next: 1,
             max_path,
-            query: Some(DetachedQuery::new(nav, max_nodes)?),
+            query: Some(QueryStorage::new(nav, max_nodes)?),
         })
     }
     /// Selects the upstream corrections the queue's sliced searches apply

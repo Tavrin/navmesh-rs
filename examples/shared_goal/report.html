@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shared destination · navmesh-rs</title>
+<style>
+:root{--ink:#172e3d;--quiet:#506571;--paper:#f0f3f5;--line:#d6dfe3;--a:#b94215;--b:#006b71;--nav:#163746}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1210px,96%);margin:24px auto}
+header,nav,.row,.keys,.tools,.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.row{justify-content:space-between}
+header{margin-bottom:20px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(23px,3vw,34px);line-height:1.2;letter-spacing:-.04em}
+h2{font-size:18px;letter-spacing:-.025em}
+.small,footer,details{color:var(--quiet);font-size:13px}
+.kicker{text-transform:uppercase;letter-spacing:.13em;font-weight:750;color:var(--b);font-size:12px;margin-bottom:6px}
+button,input{font:inherit;color:inherit;accent-color:var(--b)}
+button{cursor:pointer;background:white;border:1px solid #bdcdd3;border-radius:7px;padding:7px 12px;font-weight:600;white-space:nowrap}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #2f80bd;outline-offset:3px}
+button:hover{background:#e2edef}
+nav{gap:5px}
+nav button[aria-pressed=true]{background:var(--nav);border-color:var(--nav);color:white}
+nav button span{font-size:12px;margin-right:6px;opacity:.8}
+.grid{display:grid;grid-template-columns:1.48fr 1fr;gap:16px;align-items:start}
+section{background:white;border:1px solid var(--line);border-radius:14px;padding:19px;min-width:0}
+#scenario{margin:6px 0 14px;min-height:1.5em}
+.tools{font-size:14px}
+label,summary{cursor:pointer}
+input[type=checkbox]{vertical-align:-2px;margin:0 6px 0 0;width:15px;height:15px}
+.a{color:var(--a)}
+.b{color:var(--b)}
+#map{display:block;width:100%;border-radius:8px;background:#eff4f5;touch-action:manipulation}
+#starts circle{cursor:pointer;fill:#587782;stroke:transparent;stroke-width:6}
+#starts circle:hover{fill:#07151e}
+#starts circle.selected{fill:#102e3d}
+.keys{font-size:12px;gap:8px 14px;justify-content:center;margin:10px 0 14px}
+.keys i{display:inline-block;width:11px;height:11px;border-radius:2px;vertical-align:-1px;margin-right:5px}
+.controls{gap:7px;border-top:1px solid var(--line);padding-top:13px}
+.controls button{font-size:13px;padding:6px 10px}
+.controls input{min-width:76px;flex:1}
+#trip{min-width:100px;font-weight:650;font-size:14px}
+#tripGrade{font-size:14px;margin-top:8px}
+#tripGrade span{font-weight:700}
+aside{display:grid;gap:14px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0}
+.pair>div{background:#f1f5f6;padding:10px 14px;border-radius:9px}
+.pair strong{font-size:28px;line-height:1.35;display:block;letter-spacing:-.04em}
+.pair small{font-weight:600;color:var(--quiet)}
+table{font-size:14px;width:100%;border-collapse:collapse;text-align:right}
+td,th{padding:7px 0;border-bottom:1px solid #e6ecee}
+th{font-size:13px}
+td:first-child,th:first-child{text-align:left}
+tbody tr:last-child td{border-bottom:0}
+#quality,#reuse{padding-top:10px}
+#quality{font-size:14px;color:var(--b);font-weight:600}
+#setup{font-weight:750;font-size:20px;color:var(--b)}
+details{padding:10px 0}
+summary{font-weight:650;color:var(--ink)}
+footer{margin:10px 2px}
+@media(max-width:980px){.grid{grid-template-columns:1.3fr 1fr}section{padding:12px}.pair strong{font-size:24px}.pair>div{padding:8px}.pair small{font-size:12px}nav button{font-size:13px}}
+@media(max-width:790px){.grid{grid-template-columns:1fr}main{margin:16px auto}nav button{padding:7px 10px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><p class="kicker">navmesh-rs · Detour</p><h1>128 paths to one destination</h1></div>
+  <nav aria-label="Recorded scenario">
+    <button aria-pressed="true"><span>01</span>Gate closed</button>
+    <button aria-pressed="false"><span>02</span>Gate open</button>
+    <button aria-pressed="false"><span>03</span>Cheaper road</button>
+  </nav>
+</header>
+<div class="grid">
+  <section>
+    <div class="row"><h2>Route comparison</h2>
+      <div class="tools">
+        <label class="a"><input type="checkbox" id="showA" checked>Dashed A*</label>
+        <label class="b"><input type="checkbox" id="showB" checked>Solid GoalGuide</label>
+      </div>
+    </div>
+    <p id="scenario" class="small"></p>
+    <svg id="map" viewBox="-10 -10 660 500" role="img" aria-labelledby="mapTitle">
+      <title id="mapTitle">Recorded routes through a 64 by 48 district</title>
+      <defs>
+        <pattern id="grid" width="10" height="10" patternUnits="userSpaceOnUse">
+          <path d="M10 0H0V10" fill="none" stroke="#bfd1d6" stroke-width=".7"/>
+        </pattern>
+      </defs>
+      <rect width="640" height="480" fill="#fafcfc"/>
+      <g id="terrain"></g><rect width="640" height="480" fill="url(#grid)"/>
+      <rect id="door" x="198" y="238" width="14" height="14" fill="none" stroke-width="2.5" rx="2"/>
+      <g id="starts"></g>
+      <g fill="none" stroke-linejoin="round" stroke-linecap="round" pointer-events="none">
+        <polyline stroke="#04747d" stroke-width="5.6" id="lineB"/>
+        <polyline stroke="#d6410b" stroke-width="3.3" stroke-dasharray="6 6" id="lineA"/>
+      </g>
+      <g pointer-events="none">
+        <circle id="origin" r="6" fill="#112d3b" stroke="white" stroke-width="2"/>
+        <path id="goal" d="M0 -9L9 0L0 9L-9 0Z" fill="#112d3b" stroke="white" stroke-width="2"/>
+      </g>
+    </svg>
+    <div class="keys">
+      <span>● Start</span><span>◆ Goal</span>
+      <span><i style="background:#3a525f"></i>Wall</span>
+      <span><i style="background:#f0da9c"></i>Rough · <b id="rough"></b></span>
+      <span><i id="roadKey"></i>Road · <b id="road"></b></span>
+      <span><i id="gateKey"></i>Gate</span>
+    </div>
+    <div class="controls">
+      <label id="trip" for="slider"></label>
+      <button id="prev" aria-label="Previous route">←</button>
+      <input id="slider" type="range" min="1" value="1" aria-label="Route number">
+      <button id="next" aria-label="Next route">→</button>
+      <button id="best">Largest saving</button>
+    </div>
+    <p id="tripGrade" aria-live="polite"></p>
+    <p class="small">Choose a start dot or use the slider. Lines join portal midpoints before steering.</p>
+  </section>
+  <aside>
+    <section>
+      <h2>Completion across all routes</h2>
+      <div class="pair">
+        <div><small>p95 · frames</small><strong id="p95"></strong></div>
+        <div><small>p99 · frames</small><strong id="p99"></strong></div>
+      </div>
+      <p class="small" id="budget"></p>
+      <table>
+        <thead><tr><th>One burst</th><th class="a">A*</th><th class="b">GoalGuide</th></tr></thead>
+        <tbody id="metrics"></tbody>
+      </table>
+      <p id="quality"></p>
+    </section>
+    <section>
+      <div class="row"><h2 id="setupTitle"></h2><span id="setup"></span></div>
+      <p id="reuse"></p>
+      <p id="expense" class="small"></p>
+    </section>
+  </aside>
+</div>
+<footer>
+  <p id="source"></p>
+  <details><summary>How to read the measurements</summary>
+    <p>Each scenario uses the same 128 distinct starts, one destination and 4,096 nodes per job. The left column uses ordinary sliced A*. The right uses a shared field of weighted portal distances. The second and third scenarios refresh the previous table. A separate clean build must return identical corridors.</p>
+    <p>Frame counts start after preparation and submission. One turn emits a polygon or expands a search node. Total time includes preparation, submission and scheduler advances. It excludes scheduler allocation, edits, checking output and generating this page. Timing percentiles use the nearest rank, so p99 can equal the slowest frame.</p>
+    <p>Route cost includes both endpoint segments at current area prices. A route counts as more expensive when the increase exceeds 0.0001. The viewer switches between recorded Rust runs. No pathfinding runs in the browser.</p>
+  </details>
+</footer>
+</main>
+<script type="application/json" id="report">__NAV_DATA__</script>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const report = JSON.parse(el("report").textContent);
+const buttons = [...document.querySelectorAll("nav button")];
+const fmt = n => n.toLocaleString("en-US", {maximumFractionDigits:2});
+const ms = us => (us/1000).toFixed(3) + " ms";
+const pair = (a,b) => '<span class="a">'+a+'</span> → <span class="b">'+b+'</span>';
+let stage = 0, index = 0;
+const current = () => report.stages[stage];
+const trips = () => current().costs.trips;
+function largestSaving() {
+  const saving = t => t.costA-t.costB;
+  return trips().reduce((best,t,i) => saving(t)>saving(trips()[best]) ? i : best, 0);
+}
+function route(n) {
+  index = (n+report.jobs)%report.jobs;
+  const t = trips()[index];
+  el("slider").value = index+1;
+  el("trip").textContent = "Trip "+(index+1)+" / "+report.jobs;
+  el("lineA").setAttribute("points", t.a.join(" "));
+  el("lineB").setAttribute("points", t.b.join(" "));
+  el("lineA").style.display = el("showA").checked ? "" : "none";
+  el("lineB").style.display = el("showB").checked ? "" : "none";
+  el("origin").setAttribute("transform","translate("+t.a[0]+")");
+  el("goal").setAttribute("transform","translate("+t.b.at(-1)+")");
+  const delta = t.costA-t.costB;
+  const grade = Math.abs(delta)<.0001 ? "Equal cost" : (100*delta/t.costA).toFixed(1)+"% saved";
+  el("tripGrade").innerHTML = "Trip cost · "+pair(t.costA.toFixed(2),t.costB.toFixed(2))+" &nbsp; "+grade;
+  el("mapTitle").textContent = "Trip "+(index+1)+". "+el("tripGrade").textContent;
+}
+function scenario(i) {
+  stage = i;
+  const s = current(), a = s.a, b = s.b, costs = s.costs;
+  buttons.forEach((v,k) => v.setAttribute("aria-pressed",k===i));
+  el("scenario").textContent = [
+    "The closed gate forces a detour north. The road costs four times as much as normal ground.",
+    "A new tile opens a passage through the west wall. Road prices stay the same.",
+    "The gate stays open. The road now costs half as much as normal ground."
+  ][i];
+  const road = s.prices[1] > 1 ? "#f2ae9b" : "#7ad5b2";
+  const gate = i===0 ? "#bf3362" : "#2978c6";
+  el("terrain").innerHTML = s.terrain.map(([x,y,id]) =>
+    '<rect x="'+(10*x)+'" y="'+(10*y)+'" width="10" height="10" fill="'+
+    (id<0?"#3a525f":id===1?road:"#f0da9c")+'"/>').join("");
+  el("roadKey").style.background = road;
+  el("road").textContent = s.prices[1]+"×";
+  el("rough").textContent = s.prices[2]+"×";
+  el("gateKey").style.border = "2px solid "+gate;
+  el("door").setAttribute("stroke",gate);
+  el("p95").innerHTML = pair(a.p95,b.p95);
+  el("p99").innerHTML = pair(a.p99,b.p99);
+  const rows = [
+    ["Turns",fmt(a.turns),fmt(b.turns)],
+    ["A* expansions",fmt(a.expanded),fmt(b.expanded)],
+    ["Total route cost",fmt(costs.costA),fmt(costs.costB)],
+    ["Advance p95",ms(a.advance95),ms(b.advance95)],
+    ["Advance p99",ms(a.advance99),ms(b.advance99)],
+    ["Submission",ms(a.submit),ms(b.submit)],
+    ["All advances",ms(a.advance),ms(b.advance)],
+    ["Guide setup","—",ms(s.setup)],
+    ["Total time",ms(a.submit+a.advance),ms(b.submit+b.advance+s.setup)]
+  ];
+  el("metrics").innerHTML = rows.map(r => "<tr><td>"+r.join("</td><td>")+"</td></tr>").join("");
+  el("quality").textContent = costs.higher+" of "+report.jobs+" trips cost more than A*."+
+    (i===0?"":" "+costs.shortcuts+" beat the prior route at current prices.");
+  el("setupTitle").textContent = i===0?"Initial guide build":"Guide refresh";
+  el("setup").textContent = ms(s.setup);
+  el("reuse").textContent = (i===0?"":fmt(s.reused)+" old suffixes reused. ")+
+    fmt(s.expansions)+" labels expanded for "+fmt(s.portals)+" directed portals.";
+  el("expense").textContent = fmt(s.bytes/1024)+" KiB for the table. "+
+    (i===0?"":("A clean rebuild took "+ms(s.build)+". "))+"Setup runs outside the frame budget.";
+  route(index);
+}
+el("starts").innerHTML = trips().map((t,i) =>
+  '<circle cx="'+t.a[0][0]+'" cy="'+t.a[0][1]+'" r="2" data-trip="'+i+'"><title>Trip '+(i+1)+'</title></circle>').join("");
+el("starts").onclick = e => { if (e.target.dataset.trip !== undefined) route(Number(e.target.dataset.trip)); };
+el("budget").textContent = fmt(report.budget)+" turns per simulated frame, one turn per job in rotation.";
+el("source").textContent = "navmesh-rs · shared_goal · "+report.bits+"-bit references · "+
+  (report.optimized ? "release" : "debug")+" · One synthetic CPU run. Timing varies by machine.";
+el("slider").max = report.jobs;
+el("slider").oninput = e => route(Number(e.target.value)-1);
+el("prev").onclick = () => route(index-1);
+el("next").onclick = () => route(index+1);
+el("best").onclick = () => route(largestSaving());
+for (const k of ["showA","showB"]) el(k).onchange = () => {
+  if (!el("showA").checked && !el("showB").checked) el(k==="showA"?"showB":"showA").checked = true;
+  route(index);
+};
+buttons.forEach((btn,i) => btn.onclick = () => scenario(i));
+index = largestSaving();
+scenario(0);
+</script>
+</body>
+</html>

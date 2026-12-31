@@ -1,0 +1,40 @@
+# navmesh-rs
+
+> Pure Rust navigation mesh generation, pathfinding, crowds and obstacle carving. Import `navmesh_rs` with Rust 1.88 or later.
+
+## Available in 0.2.6
+
+- [Choose Cargo features](README.md#features) and check the [released API](https://docs.rs/navmesh-rs/0.2.6/navmesh_rs/). Disabling defaults changes polygon references to 32-bit unless you add `polyref64`. Match the tile producer.
+- [Bake triangles](src/bake.rs) with `bake::Input`, `bake::tiles` and `BakedTiles::into_navmesh`. Enable `recast` and `detour`. Use `BakeJob` for [incremental builds](README.md#incremental-baking-for-large-worlds).
+- [Compare heightfield rasterization](https://github.com/Tavrin/meshoptimizer-rs/tree/d7ee09de1d6e965130d629cec12b1ab9066eeceb/rust-asset-benchmarks) for published `navmesh-rs 0.2.6` and `rerecast 1.0.0`. This covers one baking stage on 8,192 triangles. See the unreleased workload below for route latency.
+- [Find a route](src/detour/query.rs) with `detour::NavMeshQuery`. Resolve both endpoints with `find_nearest_poly`, check for zero refs, call `find_path` and inspect `Status` before `find_straight_path`.
+- [Slice one path](README.md#one-sliced-search) with `init_sliced_find_path`, `update_sliced_find_path` and `finalize_sliced_find_path` on one borrowed query.
+- [Stream tiles](src/detour/navmesh/stream.rs) with `detour::prepare_tile`, `NavMesh::commit` and `unload_tile`. Check `ref_state`. See [reports](docs/REPORTS.md) for missing borders.
+- [Steer agents](src/crowd/mod.rs) with `crowd::Crowd`. See [replanning](docs/CROWD-REPLANNING.md), [gates and cost zones](docs/DYNAMIC-MODIFIERS.md) and [obstacle carving](README.md#dynamic-obstacles).
+
+## Unreleased in this checkout
+
+- [Interleave point and radius searches](examples/detached_jobs.rs) with [`detour::DetachedQuery`](src/detour/detached.rs). Choose `attach` or `attach_streaming` throughout a job. On `Error::MeshChanged` discard tokens, reset storage and resolve new endpoints.
+- [Schedule a burst of paths](examples/path_frames.rs) with [`detour::PathScheduler`](src/detour/scheduler.rs). Submit, advance with `Budget`, read `result`, then `remove`. Remove stale jobs before resubmitting. Change the filter revision when pass decisions or costs change.
+- [Replan after closing a gate](examples/game_loop.rs) with `PathScheduler::submit_repair`. Supply the remaining corridor after resolving current endpoints. Check for partial paths. Use `submit` for fresh costs.
+- [Guide fresh routes](README.md#guiding-fresh-paths) with `detour::RouteGuide` and `PathScheduler::submit_guided`. Rebuild after structural changes. Compare traversal cost with `NavMeshQuery::corridor_cost`.
+- [Route to one destination over weighted terrain](examples/shared_goal.rs) with `detour::GoalGuide` and `PathScheduler::submit_to_goal`. Use a `DefaultFilter` with finite positive area prices. Refresh after mesh edits or price changes. See [measurements](docs/LONG_ROUTES.md#shared-destination-and-weighted-terrain).
+- [Route while destination tables build](examples/background_goals.rs) with `PathScheduler::submit_to_goal_slot` and `advance_with_goals`. Separate path and preparation budgets. Call `boost_urgent` to alternate a late arrival with ordinary jobs. See [measurements and fallback](docs/LONG_ROUTES.md#routing-while-guides-build).
+- [Build several destination tables across frames](examples/mixed_goals.rs) with `detour::GoalGuideBuilder`. Reserve for passable directed links before deduplication. Use `advance` with a `Budget` until `Progress::Done`, then `finish`. Restart after mesh changes. See the [work and memory contract](docs/LONG_ROUTES.md#preparing-several-destinations-across-frames).
+- [Budget corridor preparation](docs/LONG_ROUTES.md#guided-searches-and-owned-hints) with `reserve_owned_repairs` and `submit_repair_owned`. Handle duplicate hints through `result`.
+- [Measure first full route and tail latency](examples/streaming_routes.rs) with `PathScheduler::set_quantum`. Compare matching work budgets and [check the tradeoffs](docs/LONG_ROUTES.md#streaming-bursts-and-corridor-repair).
+- [Reuse tile buffers](examples/reuse.rs) with [`recast::BuildScratch`](src/recast/scratch.rs) and `bake::tiles_with_scratch`. Set a retained byte cap per worker.
+
+## Run from the repository root
+
+```sh
+cargo run --locked -p navmesh-rs --no-default-features --features std,detour --example detached_jobs
+cargo run --locked --release -p navmesh-rs --no-default-features --features std,detour --example path_frames
+cargo run --locked -p navmesh-rs --no-default-features --features std,detour --example game_loop
+cargo run --locked --release -p navmesh-rs --no-default-features --features std,detour --example streaming_routes
+cargo run --locked --release -p navmesh-rs --no-default-features --features std,detour --example shared_goal -- --html routes.html
+cargo run --locked --release -p navmesh-rs --no-default-features --features std,detour --example mixed_goals -- 1024
+cargo run --locked --release -p navmesh-rs --no-default-features --features std,detour --example background_goals
+cargo run --locked --release -p navmesh-rs --example reuse
+cargo test --locked -p navmesh-rs --test detached_query --test path_scheduler --test goal_guide --test background_goals --test streaming --test reuse
+```

@@ -160,6 +160,26 @@ impl SlotTable {
             .filter_map(move |(p, pg)| pg.as_ref().map(|s| (p << shift)..(p << shift) + s.len()))
             .flatten()
     }
+
+    /// Allocated slots within one keyed column. Empty pages hold neither
+    /// resident nor parked tiles. Skip them without probing individual layers.
+    fn allocated_in(
+        &self,
+        range: core::ops::Range<usize>,
+    ) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        let shift = self.shift;
+        let first = range.start >> shift;
+        let end = range.end.div_ceil(1usize << shift);
+        self.pages[first..end]
+            .iter()
+            .enumerate()
+            .filter_map(move |(offset, page)| {
+                let slots = page.as_ref()?;
+                let base = (first + offset) << shift;
+                Some(base.max(range.start)..(base + slots.len()).min(range.end))
+            })
+            .flatten()
+    }
 }
 
 impl core::ops::Index<usize> for SlotTable {
@@ -225,6 +245,9 @@ pub struct NavMesh {
     /// Streaming state: slot policy, unloaded tiles, known columns, epoch.
     stream: stream::StreamState,
     change_epoch: u64,
+    // Explicit query rule edits must remain distinguishable from ordinary
+    // tile churn, even when both occur between two streaming attachments.
+    pub(super) query_config: u64,
     #[cfg(feature = "dynamic")]
     modifiers: modifiers::Modifiers,
 }
@@ -833,6 +856,7 @@ impl NavMesh {
             runtime_links: links::RuntimeLinks::default(),
             stream: stream::StreamState::new(policy)?,
             change_epoch: 0,
+            query_config: 0,
             #[cfg(feature = "dynamic")]
             modifiers: modifiers::Modifiers::default(),
         })
@@ -865,7 +889,16 @@ impl NavMesh {
         self.slots[ti].change_stamp = stamp;
     }
 
+    fn bump_query_config(&mut self) {
+        self.query_config = self.query_config.saturating_add(1);
+    }
+
     fn stamp_state(&mut self, ti: usize) {
+        self.bump_query_config();
+        self.stamp_loaded_state(ti);
+    }
+
+    fn stamp_loaded_state(&mut self, ti: usize) {
         #[cfg(feature = "dynamic")]
         {
             self.slots[ti].state_stamp = self.modifiers.advance();
@@ -1025,7 +1058,10 @@ impl NavMesh {
 
     fn chain(&self, x: i32, y: i32) -> impl Iterator<Item = usize> + '_ {
         // A keyed navmesh has no lookup lists: the slots of a column are computed.
-        let mut keyed = self.stream.column_slots(x, y);
+        let mut keyed = self
+            .stream
+            .column_slots(x, y)
+            .map(|r| self.slots.allocated_in(r));
         let mut cur = if keyed.is_some() {
             -1
         } else {
@@ -1061,24 +1097,21 @@ impl NavMesh {
 
     /// Slot indices of every tile at `x, y` (all layers), in lookup order.
     pub fn tiles_at(&self, x: i32, y: i32, max: usize) -> Vec<usize> {
-        self.chain(x, y)
-            .filter(|&i| {
-                self.tile(i)
-                    .is_some_and(|t| t.header.x == x && t.header.y == y)
+        self.column_tiles(x, y, false).take(max).collect()
+    }
+
+    fn column_tiles(&self, x: i32, y: i32, ground_only: bool) -> impl Iterator<Item = usize> + '_ {
+        self.chain(x, y).filter(move |&i| {
+            self.tile(i).is_some_and(|t| {
+                t.header.x == x
+                    && t.header.y == y
+                    && (!ground_only || self.link_layer() != Some(t.header.layer))
             })
-            .take(max)
-            .collect()
+        })
     }
 
     fn ground_tiles_at(&self, x: i32, y: i32, max: usize) -> Vec<usize> {
-        self.chain(x, y)
-            .filter(|&i| {
-                self.tile(i).is_some_and(|t| {
-                    t.header.x == x && t.header.y == y && self.link_layer() != Some(t.header.layer)
-                })
-            })
-            .take(max)
-            .collect()
+        self.column_tiles(x, y, true).take(max).collect()
     }
 
     /// Tile-grid bounds `[min x, min y, max x, max y]` that cover every resident
@@ -1388,10 +1421,20 @@ impl NavMesh {
         let polys = self.tile_by_ref(tile).ok_or(Error::InvalidRef)?.polys.len();
         let size = stream::check_state(tile, polys, data, self.ref_layout())?;
         let (_, it, _) = self.decode_poly_id(tile);
-        self.restore_checked_state(it as usize, data, size)
+        if self.restore_checked_state(it as usize, data, size)? {
+            self.bump_query_config();
+        }
+        Ok(())
     }
 
-    fn restore_checked_state(&mut self, ti: usize, data: &[u8], size: usize) -> Result<(), Error> {
+    // commit_with_state restores the incoming tile's own flags and areas.
+    // Only an explicit edit of an already resident tile changes query rules.
+    fn restore_checked_state(
+        &mut self,
+        ti: usize,
+        data: &[u8],
+        size: usize,
+    ) -> Result<bool, Error> {
         let tile = self
             .slots
             .get_mut(ti)
@@ -1410,9 +1453,10 @@ impl NavMesh {
                 false
             }
         }) {
-            self.stamp_state(ti);
+            self.stamp_loaded_state(ti);
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Adds a tile from its bytes into the next free slot (`addTile` without a last
@@ -1770,13 +1814,20 @@ impl NavMesh {
         if !self.stream.is_keyed() {
             self.unlink_lookup(ti, x, y);
         }
-        for j in self.ground_tiles_at(x, y, 32) {
+        // A linked tile can move out of the first 32 lookup results when
+        // higher layers arrive later. Removal must visit every resident
+        // layer before the slot can be reused with a different salt.
+        for j in self.ground_tiles_at(x, y, usize::MAX) {
             if j != ti {
                 self.unconnect_links(j, ti);
             }
         }
         for i in 0..8 {
-            for j in self.neighbour_tiles_at(x, y, i) {
+            let (dx, dy) = side_offset(i);
+            let (Some(nx), Some(ny)) = (x.checked_add(dx), y.checked_add(dy)) else {
+                continue;
+            };
+            for j in self.ground_tiles_at(nx, ny, usize::MAX) {
                 self.unconnect_links(j, ti);
             }
         }
@@ -2312,6 +2363,17 @@ impl NavMesh {
         self.slots.indices()
     }
 
+    // A detached, budgeted scan visits one allocated slot or skips one
+    // absent page. No iterator needs to borrow the mesh between frames.
+    pub(super) fn next_slot_candidate(&self, slot: usize) -> usize {
+        let page = slot >> self.slots.shift;
+        if self.slots.pages[page].is_some() {
+            slot + 1
+        } else {
+            ((page + 1) << self.slots.shift).min(self.slots.len())
+        }
+    }
+
     /// Slots holding a tile, ascending.
     pub(crate) fn resident_slots(&self) -> Vec<usize> {
         self.slots
@@ -2383,6 +2445,7 @@ impl NavMesh {
         if enabled == self.global_off_mesh {
             return;
         }
+        self.bump_query_config();
         let resident = self.ground_slots();
         if enabled {
             self.global_off_mesh = true;

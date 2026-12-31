@@ -4,10 +4,11 @@
 //! Distances and visibility are in xz. Heights are sampled from detail surfaces.
 //! Non-observable successors turn only at interval endpoints that are mesh
 //! boundary vertices (corner pruning); no further tautness pruning is applied.
+use super::detached::Binding;
 use super::{NULL_LINK, NavMeshQuery, OFFMESH_CON_BIDIR, POLYTYPE_GROUND, PolyRef, QueryFilter};
 use crate::common::sqrtf;
 use crate::{Budget, Budgeted, Error};
-use alloc::{collections::BinaryHeap, sync::Arc, vec::Vec};
+use alloc::{collections::BinaryHeap, vec::Vec};
 use core::cmp::Ordering;
 
 /// A position and its containing ground polygon.
@@ -73,13 +74,13 @@ impl PartialOrd for Open {
 ///
 /// Each resume charges one work unit per expanded state. It rejects a different
 /// mesh or removal of a touched tile; additions may be missed, as in sliced A*.
-/// The filter is borrowed for
+/// A search started on a [`super::DetachedQuery`] requires a checked attachment
+/// with matching mesh and filter revisions. The filter is borrowed for
 /// the search lifetime and must keep its traversal decisions stable. Discard the
 /// search after any error; only exhausted progress can be resumed.
 pub struct AnyAngleSearch<'f, F: QueryFilter + ?Sized> {
     filter: &'f F,
-    owner: Arc<()>,
-    epoch: u64,
+    nav: Binding,
     nodes: Vec<Node>,
     open: BinaryHeap<Open>,
     buckets: Vec<Option<usize>>,
@@ -520,8 +521,7 @@ impl<'f, F: QueryFilter + ?Sized> AnyAngleSearch<'f, F> {
             open,
             buckets,
             filter,
-            owner: query.nav().report_identity().clone(),
-            epoch: query.nav().epoch(),
+            nav: Binding::new(query),
             nodes,
             end,
             cap: query.max_nodes() as usize,
@@ -738,11 +738,9 @@ impl<'f, F: QueryFilter + ?Sized> AnyAngleSearch<'f, F> {
         budget: &mut Budget,
     ) -> Result<Budgeted<AnyAnglePath>, Error> {
         let nav = query.nav();
-        if !Arc::ptr_eq(&self.owner, nav.report_identity()) {
-            return Err(Error::MeshChanged);
-        }
-        if nav.epoch() != self.epoch
-            && nav.changed_since(self.epoch, &mut |slot| {
+        self.nav.check(nav, query.filter_revision)?;
+        if nav.epoch() != self.nav.epoch
+            && nav.changed_since(self.nav.epoch, &mut |slot| {
                 nav.decode_poly_id_tile(self.end.polygon) == slot
                     || self.nodes.iter().any(|n| {
                         nav.decode_poly_id_tile(n.poly) == slot

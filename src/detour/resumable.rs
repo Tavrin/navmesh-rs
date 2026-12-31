@@ -16,37 +16,26 @@
 //! last step, or the navmesh's removal log no longer reaches back that far, the step
 //! fails with [`Error::MeshChanged`] instead of reading stale refs; restart the
 //! search. The raycast has no node pool and fails on any unload or removal.
+//! Searches started on a [`super::DetachedQuery`] instead require a checked
+//! attachment with the same mesh and filter revisions.
 
 use alloc::vec::Vec;
 
+use super::detached::Binding;
 use super::math::*;
 use super::node::{NodePool, NodeQueue};
-use super::query::{NavMeshQuery, QueryFilter, RaycastHit, pool_changed};
+use super::query::{NavMeshQuery, QueryData, QueryFilter, RaycastHit, pool_changed};
 use super::query_local::{NeighbourhoodState, RaycastState, Region, SurfaceState, WallState};
 use super::{PolyRef, Status};
 use crate::{Budget, Error, Progress};
 
-/// The navmesh a search began on (its address) and the epoch it was last checked
-/// at.
-#[derive(Clone, Copy)]
-struct Stamp {
-    id: usize,
-    epoch: u64,
-}
-
-fn nav_id(q: &NavMeshQuery) -> Stamp {
-    Stamp {
-        id: core::ptr::from_ref(q.nav()).addr(),
-        epoch: q.nav().epoch(),
+fn check_nav(q: &NavMeshQuery, stamp: &mut Binding, pool: Option<&NodePool>) -> Result<(), Error> {
+    let checked = stamp.check(q.nav(), q.filter_revision);
+    if stamp.is_checked() || q.filter_revision.is_some() {
+        return checked;
     }
-}
-
-/// Checks that `q` is over the search's navmesh and that no tile the search
-/// touched (`pool`; any tile without one) lost its tile since the stamp's epoch,
-/// then moves the stamp to the current epoch.
-fn check_nav(q: &NavMeshQuery, stamp: &mut Stamp, pool: Option<&NodePool>) -> Result<(), Error> {
-    let now = nav_id(q);
-    if now.id != stamp.id {
+    // Preserve the plain query's error for using a different mesh.
+    if checked.is_err() {
         return Err(Error::InvalidParameter(
             "search resumed with a query over another navmesh",
         ));
@@ -58,7 +47,7 @@ fn check_nav(q: &NavMeshQuery, stamp: &mut Stamp, pool: Option<&NodePool>) -> Re
     if changed {
         return Err(Error::MeshChanged);
     }
-    stamp.epoch = now.epoch;
+    stamp.epoch = q.nav().epoch();
     Ok(())
 }
 
@@ -70,12 +59,31 @@ impl NavMeshQuery<'_> {
         open: &mut NodeQueue,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        // A token has its own pools, so the query's sliced state must
+        // travel with its original pools, including on filter unwind.
+        struct Loan<'s, 'nav> {
+            query: &'s mut NavMeshQuery<'nav>,
+            pool: &'s mut NodePool,
+            open: &'s mut NodeQueue,
+            saved: QueryData,
+        }
+        impl Drop for Loan<'_, '_> {
+            fn drop(&mut self) {
+                core::mem::swap(&mut self.query.node_pool, self.pool);
+                core::mem::swap(&mut self.query.open_list, self.open);
+                self.query.query = self.saved;
+            }
+        }
         core::mem::swap(&mut self.node_pool, pool);
         core::mem::swap(&mut self.open_list, open);
-        let r = f(self);
-        core::mem::swap(&mut self.node_pool, pool);
-        core::mem::swap(&mut self.open_list, open);
-        r
+        let saved = core::mem::take(&mut self.query);
+        let loan = Loan {
+            query: self,
+            pool,
+            open,
+            saved,
+        };
+        f(loan.query)
     }
 
     /// Runs `f` with `pool` standing in for the query's small node pool.
@@ -154,7 +162,7 @@ impl NavMeshQuery<'_> {
             q.dijkstra_start(start_ref, center)
         })?;
         Ok(DistanceToWallSearch {
-            nav: nav_id(self),
+            nav: Binding::new(self),
             pool,
             open,
             center: *center,
@@ -179,7 +187,7 @@ impl NavMeshQuery<'_> {
             q.neighbourhood_start(start_ref, &mut out, max)
         })?;
         Ok(LocalNeighbourhoodSearch {
-            nav: nav_id(self),
+            nav: Binding::new(self),
             pool,
             center: *center,
             radius_sqr: sqr(radius),
@@ -205,7 +213,7 @@ impl NavMeshQuery<'_> {
             q.surface_start(start_ref, start_pos, end_pos)
         })?;
         Ok(SurfaceMoveSearch {
-            nav: nav_id(self),
+            nav: Binding::new(self),
             pool,
             state,
             max_visited,
@@ -225,7 +233,7 @@ impl NavMeshQuery<'_> {
         prev_ref: PolyRef,
     ) -> Result<RaycastSearch, Error> {
         Ok(RaycastSearch {
-            nav: nav_id(self),
+            nav: Binding::new(self),
             state: self
                 .raycast_start(start_ref, start_pos, end_pos, options, max_path, prev_ref)?,
         })
@@ -234,8 +242,13 @@ impl NavMeshQuery<'_> {
 
 /// A resumable `findPolysAroundCircle` or `findPolysAroundShape` (not in
 /// recastnavigation).
+///
+/// A token started through [`super::DetachedQuery::attach`] requires a
+/// checked attachment with matching mesh and filter revisions for both
+/// [`resume`](Self::resume) and [`path_to`](Self::path_to). Its stored
+/// results are snapshots and are not revalidated by [`results`](Self::results).
 pub struct PolysAroundSearch {
-    nav: Stamp,
+    nav: Binding,
     pool: NodePool,
     open: NodeQueue,
     center: [f32; 3],
@@ -261,7 +274,7 @@ impl PolysAroundSearch {
             q.dijkstra_start(start_ref, &center)
         })?;
         Ok(PolysAroundSearch {
-            nav: nav_id(q),
+            nav: Binding::new(q),
             pool,
             open,
             center,
@@ -333,14 +346,14 @@ impl PolysAroundSearch {
         path: &mut Vec<PolyRef>,
         max_path: usize,
     ) -> Result<Status, Error> {
-        check_nav(q, &mut { self.nav }, Some(&self.pool))?;
+        check_nav(q, &mut self.nav.clone(), Some(&self.pool))?;
         q.path_from_pool(&self.pool, end_ref, path, max_path)
     }
 }
 
 /// A resumable `findDistanceToWall` (not in recastnavigation).
 pub struct DistanceToWallSearch {
-    nav: Stamp,
+    nav: Binding,
     pool: NodePool,
     open: NodeQueue,
     center: [f32; 3],
@@ -397,7 +410,7 @@ impl DistanceToWallSearch {
 
 /// A resumable `findLocalNeighbourhood` (not in recastnavigation).
 pub struct LocalNeighbourhoodSearch {
-    nav: Stamp,
+    nav: Binding,
     pool: NodePool,
     center: [f32; 3],
     radius_sqr: f32,
@@ -456,7 +469,7 @@ impl LocalNeighbourhoodSearch {
 
 /// A resumable `moveAlongSurface` (not in recastnavigation).
 pub struct SurfaceMoveSearch {
-    nav: Stamp,
+    nav: Binding,
     pool: NodePool,
     state: SurfaceState,
     max_visited: usize,
@@ -502,7 +515,7 @@ impl SurfaceMoveSearch {
 
 /// A resumable raycast (not in recastnavigation).
 pub struct RaycastSearch {
-    nav: Stamp,
+    nav: Binding,
     state: RaycastState,
 }
 

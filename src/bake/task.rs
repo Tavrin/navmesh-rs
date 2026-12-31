@@ -13,7 +13,8 @@ use super::source::{OffMeshSink, VolumeSink};
 use super::{AreaVolume, BakeConfig, Input, Partition, work};
 use crate::detour::{self, NavMeshCreateParams};
 use crate::recast::{
-    self, CompactHeightfield, Config, ContourSet, Heightfield, PolyMesh, PolyMeshDetail,
+    self, BuildScratch, CompactHeightfield, Config, ContourSet, Heightfield, PolyMesh,
+    PolyMeshDetail,
 };
 use crate::{CancelToken, Error, Limits, UpstreamFixes, Usage, Workspace};
 
@@ -350,8 +351,15 @@ impl<'a> TileTask<'a> {
 
     /// Runs the next stage. After an error the task must be dropped.
     pub(super) fn advance(&mut self) -> Result<Advance, Error> {
+        self.advance_in(None)
+    }
+
+    pub(super) fn advance_in(
+        &mut self,
+        mut scratch: Option<&mut BuildScratch>,
+    ) -> Result<Advance, Error> {
         if let Some(source) = self.source.take() {
-            self.gather(source)?;
+            self.gather(source, scratch)?;
             return Ok(Advance::More);
         }
         match mem::replace(&mut self.state, State::Finished) {
@@ -375,8 +383,8 @@ impl<'a> TileTask<'a> {
             State::NewHeightfield { tris, areas } => {
                 let cfg = self.cfg;
                 let hf = self.tw.stage(|ws| {
-                    Heightfield::new(
-                        ws, cfg.width, cfg.height, cfg.bmin, cfg.bmax, cfg.cs, cfg.ch,
+                    Heightfield::new_in(
+                        ws, cfg.width, cfg.height, cfg.bmin, cfg.bmax, cfg.cs, cfg.ch, scratch,
                     )
                 })?;
                 self.state = State::Rasterize { hf, tris, areas };
@@ -396,6 +404,9 @@ impl<'a> TileTask<'a> {
                     });
                     self.tw
                         .stage(|ws| hf.rasterize_indexed(ws, verts, &tris, &areas, climb, grid))?;
+                }
+                if let Some(s) = scratch {
+                    s.recycle_triangles(tris, areas);
                 }
                 self.state = State::Filter { hf, which: 0 };
                 Ok(Advance::More)
@@ -446,10 +457,18 @@ impl<'a> TileTask<'a> {
             State::Compact { hf } => {
                 let cfg = self.cfg;
                 let chf = self.tw.stage(|ws| {
-                    CompactHeightfield::build(ws, cfg.walkable_height, cfg.walkable_climb, &hf)
+                    CompactHeightfield::build_in(
+                        ws,
+                        cfg.walkable_height,
+                        cfg.walkable_climb,
+                        &hf,
+                        scratch.as_deref_mut(),
+                    )
                 })?;
                 if self.c.links.is_some() || self.c.extended_links.enabled() {
                     self.solid = Some(hf);
+                } else if let Some(s) = scratch {
+                    hf.recycle(s);
                 }
                 self.state = State::Erode { chf };
                 Ok(Advance::More)
@@ -593,16 +612,23 @@ impl<'a> TileTask<'a> {
                     fixes |= UpstreamFixes::ZERO_SAMPLE_DIST;
                 }
                 let detail = self.tw.trusted_stage(|ws| {
-                    PolyMeshDetail::build_with_fixes(
+                    PolyMeshDetail::build_in(
                         ws,
                         &mesh,
                         &chf,
                         cfg.detail_sample_dist,
                         cfg.detail_sample_max_error,
                         fixes,
+                        scratch.as_deref_mut(),
                     )
                 })?;
                 if mesh.npolys == 0 {
+                    if let Some(s) = scratch {
+                        chf.recycle(s);
+                        if let Some(hf) = self.solid.take() {
+                            hf.recycle(s);
+                        }
+                    }
                     if let Some(stats) = &mut self.report {
                         self.tw.stage(|ws| stats.finish(None, report, ws))?;
                     }
@@ -616,6 +642,9 @@ impl<'a> TileTask<'a> {
                         report,
                     }
                 } else {
+                    if let Some(s) = scratch {
+                        chf.recycle(s);
+                    }
                     State::Dnav {
                         mesh,
                         detail,
@@ -652,6 +681,10 @@ impl<'a> TileTask<'a> {
                     )?;
                     Ok((links, incoming))
                 })?;
+                if let Some(s) = scratch {
+                    solid.recycle(s);
+                    chf.recycle(s);
+                }
                 self.state = State::Dnav {
                     mesh,
                     detail,
@@ -683,13 +716,23 @@ impl<'a> TileTask<'a> {
         }
     }
 
-    fn gather(&mut self, source: TriSource<'a>) -> Result<(), Error> {
+    fn gather(
+        &mut self,
+        source: TriSource<'a>,
+        scratch: Option<&mut BuildScratch>,
+    ) -> Result<(), Error> {
         let (tris, areas, mode) = match source {
             TriSource::Bucket { input, bucket } => self.tw.stage(|ws| {
                 work(ws, bucket.len())?;
-                let mut tris =
-                    ws.vec_with_capacity(bucket.len().checked_mul(3).ok_or(Error::SizeOverflow)?)?;
-                let mut areas = ws.vec_with_capacity(bucket.len())?;
+                let (mut tris, mut areas) = match scratch {
+                    Some(s) => s.triangles(ws, bucket.len())?,
+                    None => (
+                        ws.vec_with_capacity(
+                            bucket.len().checked_mul(3).ok_or(Error::SizeOverflow)?,
+                        )?,
+                        ws.vec_with_capacity(bucket.len())?,
+                    ),
+                };
                 for &i in bucket {
                     tris.extend_from_slice(&input.tris[i * 3..i * 3 + 3]);
                     areas.push(input.areas.map_or(0, |a| a[i]));

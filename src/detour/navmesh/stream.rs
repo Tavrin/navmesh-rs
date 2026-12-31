@@ -548,29 +548,41 @@ impl NavMesh {
     /// or with an unloaded tile, is reported as an unloaded border by queries.
     /// Declarations do not change refs or the epoch.
     pub fn mark_known(&mut self, key: TileKey, layers: u8) {
-        if layers == 0 {
-            self.stream.known.remove(&(key.x, key.y));
+        let changed = if layers == 0 {
+            self.stream.known.remove(&(key.x, key.y)).is_some()
         } else {
-            self.stream.known.insert((key.x, key.y), layers);
+            self.stream.known.insert((key.x, key.y), layers) != Some(layers)
+        };
+        if changed {
+            self.bump_query_config();
         }
     }
 
     /// Whether column `(x, y)` is known but not fully resident.
     pub fn is_column_unloaded(&self, x: i32, y: i32) -> bool {
-        let parked = match self.stream.column_slots(x, y) {
-            Some(r) => r.into_iter().any(|i| self.slots[i].parked.is_some()),
-            None => self
-                .stream
-                .parked
-                .range((x, y, i32::MIN)..=(x, y, i32::MAX))
-                .next()
-                .is_some(),
-        };
+        let parked = self.stream.parked_count != 0
+            && match self.stream.column_slots(x, y) {
+                Some(r) => self
+                    .slots
+                    .allocated_in(r)
+                    .any(|i| self.slots[i].parked.is_some()),
+                None => self
+                    .stream
+                    .parked
+                    .range((x, y, i32::MIN)..=(x, y, i32::MAX))
+                    .next()
+                    .is_some(),
+            };
         if parked {
             return true;
         }
         match self.stream.known.get(&(x, y)) {
-            Some(&want) => self.ground_tiles_at(x, y, usize::from(want)).len() < want as usize,
+            Some(&want) => {
+                self.column_tiles(x, y, true)
+                    .take(usize::from(want))
+                    .count()
+                    < want as usize
+            }
             None => false,
         }
     }
@@ -876,7 +888,7 @@ impl NavMesh {
         };
         if self.is_column_unloaded(x, y) {
             EdgeKind::UnloadedBorder(TileKey { x, y })
-        } else if self.tiles_at(x, y, 1).is_empty() {
+        } else if self.column_tiles(x, y, false).next().is_none() {
             EdgeKind::WorldEdge
         } else {
             EdgeKind::Wall
@@ -1247,4 +1259,45 @@ impl ResidencyRecord {
             entries,
         })
     }
+}
+
+#[test]
+fn detached_query_rejects_exhausted_revisions_and_reuses_nodes() {
+    use crate::detour::DetachedQuery;
+    let mut nav = NavMesh::new(&NavMeshParams {
+        tile_width: 1.,
+        tile_height: 1.,
+        max_tiles: 2,
+        max_polys: 8,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut storage = DetachedQuery::new(&nav, 8).unwrap();
+    let nodes = storage.attach(&nav, 0).unwrap().node_pool.nodes.as_ptr();
+    storage.reset();
+    assert_eq!(
+        storage.attach(&nav, 1).unwrap().node_pool.nodes.as_ptr(),
+        nodes
+    );
+    storage.reset();
+    for field in 0..3 {
+        let mut exhausted = nav.clone();
+        match field {
+            0 => exhausted.stream.epoch = u64::MAX,
+            1 => exhausted.change_epoch = u64::MAX,
+            _ => exhausted.query_config = u64::MAX,
+        }
+        assert!(matches!(
+            storage.attach(&exhausted, 0),
+            Err(Error::MeshChanged)
+        ));
+        assert!(matches!(
+            storage.attach_streaming(&exhausted, 0),
+            Err(Error::MeshChanged)
+        ));
+    }
+    nav.change_epoch = u64::MAX - 1;
+    storage.attach(&nav, 0).unwrap().detach();
+    nav.advance_change_epoch();
+    assert!(matches!(storage.attach(&nav, 0), Err(Error::MeshChanged)));
 }

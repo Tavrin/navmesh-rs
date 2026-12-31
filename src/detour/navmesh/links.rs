@@ -188,6 +188,7 @@ impl NavMesh {
             }
         }
         self.runtime_links.layer = layer;
+        self.bump_query_config();
         Ok(())
     }
 
@@ -540,6 +541,10 @@ impl NavMesh {
             });
             let owner = self.base_ref(ti) | ip as PolyRef;
             if old != report {
+                // A pending link can change availability or landings while
+                // staying non-traversable on both sides. Ordinary searches
+                // only track traversable edges. Checked jobs reject either.
+                self.bump_query_config();
                 self.stamp_tile_change(ti);
                 self.stamp_link_landings(old);
                 self.stamp_link_landings(report);
@@ -752,6 +757,7 @@ impl NavMesh {
             self.slots.ensure(target.ti)?;
         }
         self.runtime_links.layer = layer_opt;
+        self.bump_query_config();
         for (target, tile) in plans {
             self.attach(tile.tile, target, target.salt, Some(tile.hash), true);
         }

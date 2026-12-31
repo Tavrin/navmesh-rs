@@ -587,6 +587,21 @@ Results at the commit that added it:
 
 ## Work budgets
 
+The measurements below cover query and crowd budgets. The unreleased
+[`PathScheduler`](../README.md#sharing-a-frame-budget-across-paths) also
+charges one turn per partial path border check, emitted polygon or failed job.
+[Scheduler tests](../tests/path_scheduler.rs) cover turn accounting, cancellation,
+slot reuse and stale results. The [frame workload](../examples/path_frames.rs)
+compares completed corridors and status with ordinary sliced A*.
+[Streaming bursts](LONG_ROUTES.md#streaming-bursts-and-corridor-repair)
+compare the same full searches under two quanta. The repair comparison
+checks live polygons, filters, directed portals and endpoints independently
+of how closely the resulting corridor matches fresh A*. The same workload
+compares [guided searches and owned hints](LONG_ROUTES.md#guided-searches-and-owned-hints)
+under a matching turn budget and measures the traversal cost of each output.
+Tests exercise changed costs, reopened shortcuts, stale guides, limited node
+pools, cancellation during preparation and incremental overlap indexing.
+
 Upstream budgets only the sliced A*. Every Detour query that can walk an unbounded part of the
 navmesh now has a budgeted form taking a `Budget`, and `Crowd::update_budgeted` bounds a crowd
 tick. One unit is one expansion: a polygon popped from a search, a polygon a raycast enters, a

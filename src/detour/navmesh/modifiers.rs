@@ -609,6 +609,7 @@ impl NavMesh {
         }
         self.modifiers = modifiers;
 
+        self.bump_query_config();
         let stamp = self.modifiers.advance();
         let change = self.advance_change_epoch();
         for ((_, _, _, ti), polys) in dirty {
@@ -697,6 +698,7 @@ impl NavMesh {
     }
 
     fn apply_modifier_edit(&mut self, dirty: BTreeMap<Location, Vec<usize>>) {
+        self.bump_query_config();
         let stamp = self.modifiers.advance();
         let change = self.advance_change_epoch();
         for ((_, _, _, ti), polys) in dirty {
@@ -722,6 +724,7 @@ impl NavMesh {
         if !layer.set_enabled(id, enabled)? {
             return Ok(false);
         }
+        self.bump_query_config();
         let stamp = self.modifiers.advance();
         let change = self.advance_change_epoch();
         for ((_, _, _, ti), polys) in self.modifiers.by_modifier.get(&id).into_iter().flatten() {
@@ -879,6 +882,7 @@ impl NavMesh {
         {
             self.stamp_state(ti);
         } else {
+            self.bump_query_config();
             self.modifiers.advance();
         }
         true
@@ -930,6 +934,7 @@ impl NavMesh {
             if self.modifiers.apply(tile, ti, [ip]) {
                 self.stamp_state(ti);
             } else {
+                self.bump_query_config();
                 self.modifiers.advance();
             }
         }

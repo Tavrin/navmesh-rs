@@ -612,3 +612,65 @@ fn stitched_super_records_follow_a_distant_one_way_landing_and_reject_edits() {
     nav.set_runtime_link_enabled(ID, false).unwrap();
     assert_eq!(navigator.sync(&nav), Err(Error::MeshChanged));
 }
+
+#[test]
+fn shared_goal_checks_both_managed_link_landings() -> Result<(), Error> {
+    let (mut nav, a, b) = scene(1, 1);
+    nav.add_runtime_link(spec(), true)?;
+    let link = path(&nav, [a, b], [START, END])[1];
+    let mut f = DefaultFilter::default();
+    let guide = GoalGuide::new(&nav, b, &END, &f)?;
+    nav.set_poly_flags(a, 3)?;
+    let current = guide.refresh(&nav, &f)?;
+    assert!(current.portals() > 0);
+    f.exclude_flags = 2;
+    let blocked = std::sync::Arc::new(current.refresh(&nav, &f)?);
+    let mut task = GoalGuideBuilder::refresh(&nav, std::sync::Arc::new(current), &f, 0)?;
+    assert!(
+        task.advance(&nav, &mut navmesh_rs::Budget::new(1024))?
+            .is_done()
+    );
+    assert_eq!(task.finish(&nav)?.portals(), 0);
+    assert_eq!(blocked.portals(), 0);
+    assert!(matches!(
+        GoalGuide::new(&nav, link, &START, &f),
+        Err(Error::InvalidRef)
+    ));
+    let mut scheduler = PathScheduler::new(&nav, 1, 8)?;
+    assert_eq!(
+        scheduler.submit_to_goal(&nav, link, b, &START, &END, &f, 1, &blocked),
+        Err(Error::InvalidRef)
+    );
+    Ok(())
+}
+
+#[test]
+fn budgeted_goal_counts_parallel_landing_edges_before_compaction() -> Result<(), Error> {
+    let (mut nav, a, _) = scene(2, 1);
+    let mut same = spec();
+    same.bidirectional = true;
+    same.end = [6., 0., 5.];
+    let report = nav.add_runtime_link(same, true)?;
+    assert_eq!(
+        (report.start, report.end),
+        (Landing::Connected(a), Landing::Connected(a))
+    );
+    let filter = DefaultFilter::default();
+    let eager = GoalGuide::new(&nav, a, &START, &filter)?;
+    assert_eq!(eager.portals(), 2);
+    let mut small = GoalGuideBuilder::new(&nav, a, &START, &filter, 3)?;
+    assert_eq!(
+        small.advance(&nav, &mut navmesh_rs::Budget::unlimited()),
+        Err(Error::LimitExceeded)
+    );
+    let mut enough = GoalGuideBuilder::new(&nav, a, &START, &filter, 4)?;
+    assert!(
+        enough
+            .advance(&nav, &mut navmesh_rs::Budget::new(1024))?
+            .is_done()
+    );
+    let guide = enough.finish(&nav)?;
+    assert_eq!(guide.portals(), eager.portals());
+    assert_eq!(guide.expansions(), eager.expansions());
+    Ok(())
+}
